@@ -1,0 +1,24 @@
+name: Question
+description: How do I do X? Is this expected?
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Open-ended questions fit best in [Discussions](https://github.com/Egoushka/weft/discussions), where the answer helps the next person too. Use this form when the answer should end in a docs fix.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What you are trying to do, what you read, and where you got stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: |
+        Paste the output of `git describe --tags --always`, your operating system and the runtime version you use. Remove anything private.
+      render: text
+    validations:
+      required: false
