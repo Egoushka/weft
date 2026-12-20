@@ -18,6 +18,9 @@ pub struct Request {
     pub op: String,
     #[serde(default)]
     pub params: Value,
+    /// Optional caller credential for daemons that require authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -43,11 +46,17 @@ impl Request {
             id: None,
             op: op.to_string(),
             params,
+            auth: None,
         }
     }
 
     pub fn with_id(mut self, id: Value) -> Self {
         self.id = Some(id);
+        self
+    }
+
+    pub fn with_auth(mut self, auth: impl Into<String>) -> Self {
+        self.auth = Some(auth.into());
         self
     }
 }
@@ -126,6 +135,20 @@ pub fn call(socket: &Path, request: &Request) -> Result<Response> {
 /// Convenience helper returning just the result payload or a structured error.
 pub fn call_value(socket: &Path, op: &str, params: Value) -> Result<Value> {
     call(socket, &Request::new(op, params))?.into_result()
+}
+
+/// Send a request with an optional daemon auth token.
+pub fn call_value_with_auth(
+    socket: &Path,
+    op: &str,
+    params: Value,
+    auth: Option<&str>,
+) -> Result<Value> {
+    let request = match auth {
+        Some(token) => Request::new(op, params).with_auth(token),
+        None => Request::new(op, params),
+    };
+    call(socket, &request)?.into_result()
 }
 
 pub fn error_payload(kind: &str, message: &str) -> Value {
