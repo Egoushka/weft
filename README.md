@@ -58,7 +58,7 @@ Implemented:
 
 - every state change is an event signed by the state identity; reopening verifies the hash chain and every Ed25519 signature and rejects unsigned, retargeted, or tampered logs
 - identity is generated atomically as `identity.key` (PKCS#8, mode 0600) when an empty state directory is opened; a non-empty log without its identity is refused
-- SHA-256 CAS with atomic writes and byte verification
+- SHA-256 CAS with atomic writes and byte verification; `put` replaces a corrupt object atomically
 - capability grants with kind, scope containment, revocation, and budget consumption
 - budget kinds require `max`; starting a job reserves per-job leases atomically in `job.started`, succeeds consume them, and retry/failure/cancel refund them
 - durable job queue with priority, ordering, `not_before`, per-attempt `timeout_ms` (process-group kill), retry backoff, cancellation, and capability admission; attempt history and failed-attempt CAS bundles survive replay

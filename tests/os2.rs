@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Instant;
 use tempfile::tempdir;
 use weft::capability::CapabilityRequest;
+use weft::cas::Cas;
 use weft::client::Client;
 use weft::console;
 use weft::executor::{execute_job_with_backend, execute_next_with_backend};
@@ -635,6 +636,19 @@ fn targeted_job_execution_leaves_other_jobs_queued() {
     assert!(kernel.start_job("second", 200).is_err());
     let report = execute_job_with_backend(&mut kernel, "first", 200, None).unwrap();
     assert_eq!(report.job_id, "first");
+}
+
+#[test]
+fn cas_put_repairs_corrupt_object() {
+    let dir = tempdir().unwrap();
+    let cas = Cas::new(dir.path()).unwrap();
+    let hash = cas.put(b"good").unwrap();
+    let path = cas.path(&hash).unwrap();
+    fs::write(&path, b"bad").unwrap();
+    assert!(!cas.verify(&hash).unwrap());
+    assert_eq!(cas.put(b"good").unwrap(), hash);
+    assert_eq!(cas.get(&hash).unwrap(), b"good");
+    assert!(cas.verify(&hash).unwrap());
 }
 
 #[test]

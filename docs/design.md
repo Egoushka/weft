@@ -14,7 +14,7 @@ The kernel state directory (`--dir`) and the job workspace (`--workspace`) are s
 
 ## CAS
 
-Objects are stored by SHA-256 under `cas/objects/<first two hex>/<hash>`. Writes go to a temporary sibling and rename into place. Reads validate the hash format; `verify` re-hashes the bytes. The CAS is content-addressed, so duplicate puts are idempotent.
+Objects are stored by SHA-256 under `cas/objects/<first two hex>/<hash>`. Writes go to a temporary sibling and rename into place. Reads validate the hash format; `verify` re-hashes the bytes. The CAS is content-addressed, so duplicate puts are idempotent; `put` checks an existing object's bytes and replaces it atomically if it is corrupt.
 
 Large values pass as hashes, not copies. Tool payloads and execution reports should live in the CAS; events carry keys and small metadata.
 

@@ -32,17 +32,19 @@ impl Cas {
         self.root.join("objects").join(&hash[..2]).join(hash)
     }
 
-    /// Store bytes and return their lowercase SHA-256 hex.
+    /// Store bytes and return their lowercase SHA-256 hex. An existing object
+    /// whose bytes no longer match its name is replaced atomically.
     pub fn put(&self, bytes: &[u8]) -> Result<String> {
         let hash = sha256_hex(bytes);
         let path = self.path_for(&hash);
-        if !path.exists() {
-            let parent = path.parent().expect("object path has a parent");
-            fs::create_dir_all(parent)?;
-            let tmp = parent.join(format!(".{}.{}.tmp", hash, std::process::id()));
-            fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, &path)?;
+        if fs::read(&path).is_ok_and(|existing| sha256_hex(&existing) == hash) {
+            return Ok(hash);
         }
+        let parent = path.parent().expect("object path has a parent");
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".{}.{}.tmp", hash, std::process::id()));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
         Ok(hash)
     }
 
