@@ -1,8 +1,9 @@
 use crate::capability::{validate_request, CapabilityRequest, Lease};
 use crate::error::{Error, Result};
 use crate::sandbox::SandboxMode;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 
 fn default_max_attempts() -> u32 {
     1
@@ -11,11 +12,70 @@ fn default_max_attempts() -> u32 {
 /// How one declared process environment variable is produced. `value` is
 /// public manifest data; `secret` is a logical secret-store item name resolved
 /// by the host at execution time. Secret values never enter a job spec.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum EnvironmentBinding {
     Value { value: String },
     Secret { secret: String },
+}
+
+impl<'de> Deserialize<'de> for EnvironmentBinding {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BindingVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BindingVisitor {
+            type Value = EnvironmentBinding;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with exactly one of value or secret")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut value: Option<String> = None;
+                let mut secret: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "value" => {
+                            if value.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value()?);
+                        }
+                        "secret" => {
+                            if secret.is_some() {
+                                return Err(serde::de::Error::duplicate_field("secret"));
+                            }
+                            secret = Some(map.next_value()?);
+                        }
+                        other if other.starts_with("x-") => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["value", "secret"],
+                            ))
+                        }
+                    }
+                }
+                match (value, secret) {
+                    (Some(value), None) => Ok(EnvironmentBinding::Value { value }),
+                    (None, Some(secret)) => Ok(EnvironmentBinding::Secret { secret }),
+                    _ => Err(serde::de::Error::custom(
+                        "environment binding must declare exactly one of value or secret",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(BindingVisitor)
+    }
 }
 
 impl EnvironmentBinding {
