@@ -97,9 +97,9 @@ Keep the kernel crate free of host assumptions so a Linux adapter, WASM/WASI exe
 | `cap.consumed` | budget was debited |
 | `job.enqueued` | a job spec entered the durable queue |
 | `job.started` | a job was admitted and marked running (attempt count and reserved leases) |
-| `job.retried` | a failed attempt returned to the queue with `not_before_ms`; leases refunded |
+| `job.retried` | a failed attempt returned to the queue with `not_before_ms` and its output bundle; leases refunded |
 | `job.succeeded` | a running attempt completed successfully; leases consumed |
-| `job.failed` | retries were exhausted or absent; leases refunded |
+| `job.failed` | retries were exhausted or absent; leases refunded; output bundle retained |
 | `job.cancelled` | a queued/running job was cancelled; leases refunded |
 
 Every event carries the signing key and signature; `weft verify` rechecks both the chain and the signatures.
