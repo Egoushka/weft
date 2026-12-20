@@ -8,7 +8,7 @@
 - **OS sandbox adapter** for executed jobs (bubblewrap preferred, unshare fallback)
 - **Unix-socket daemon**, remote CLI, and console-first shell
 
-It is OS-2: the kernel is a standalone Rust crate and binary, not an OS distribution. A later shell (Loom: console/TUI, services, host packaging) composes it into the full work OS.
+It is OS-2: the kernel is a standalone Rust crate and binary, not an OS distribution. A later shell ([Loom](https://github.com/Egoushka/loom): console/TUI, services, host packaging) composes it into the full work OS.
 
 ## Run
 
@@ -108,4 +108,4 @@ Every event carries the signing key and signature; `weft verify` rechecks both t
 
 ## Bootstrap plan
 
-OS-1 built the durable kernel (event log, CAS, scheduler, capabilities). OS-2 adds signed events/manifests, budget leases, sandbox enforcement, the daemon protocol, and the console shell. The manifest standard (`keel/v1`) is a separate project so it can be adopted without adopting this OS.
+OS-1 built the durable kernel (event log, CAS, scheduler, capabilities). OS-2 adds signed events/manifests, budget leases, sandbox enforcement, the daemon protocol, and the console shell. The manifest standard ([`keel/v1`](https://github.com/Egoushka/keel)) is a separate project so it can be adopted without adopting this OS.
