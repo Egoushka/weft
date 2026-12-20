@@ -49,6 +49,8 @@ There is no internal ticker or sleep loop. A host wakes the scheduler on new eve
 
 ## Sandbox adapter
 
+The Landlock backend (`Backend::Landlock`) applies a ruleset in the child via `pre_exec` before exec: all supported filesystem access types are handled, read/execute is allowed beneath runtime paths, `/etc`, `/proc`, and read-only granted mounts; write access is allowed only beneath writable granted mounts and `/dev` files; TCP bind/connect is handled and left empty when no network capability was granted (ABI 4+). No host `/tmp` is allowed; children get only declared mounts plus runtime paths. The report records `sandbox: "landlock"` and `sandbox_enforced: true`.
+
 `JobSpec.environment` is a map of variable names to environment bindings. A `value` binding is public manifest data; a `secret` binding names one host secret-store item and fails the job before spawn when unavailable. The executor clears the child environment and applies only declared bindings plus a minimal `PATH` when unset, so host variables do not leak implicitly. Secrets resolve from `WEFT_SECRETS_DIR/<logical-name>` (recommended mode 0600, one trailing newline stripped) or `WEFT_SECRET_<UPPER_SNAKE_NAME>`; secret values never enter event payloads, job specs, argv, reports, or error text.
 
 `JobSpec.sandbox` is `none`, `auto`, or `required`. `executor::execute_next` starts the next job and executes it under a plan derived from `sandbox::build_policy`:

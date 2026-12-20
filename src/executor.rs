@@ -140,6 +140,7 @@ fn build_plan(workspace: &Path, spec: &JobSpec, backend: Option<Backend>) -> Res
             backend: None,
             enforced: false,
             note: Some("sandbox disabled".into()),
+            landlock: None,
         }),
         SandboxMode::Auto | SandboxMode::Required => {
             let policy = build_policy(workspace, spec)?;
@@ -290,6 +291,13 @@ fn execute_started(
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
+    if let Some(landlock) = plan.landlock.clone() {
+        // SAFETY: `apply_landlock` only invokes async-signal-safe syscalls and
+        // closes every descriptor it opens before returning.
+        unsafe {
+            command.pre_exec(move || crate::sandbox::apply_landlock(&landlock));
+        }
+    }
 
     let (success, exit_code, stdout_bytes, stderr_bytes, error) =
         run_command(command, spec.timeout_ms);
