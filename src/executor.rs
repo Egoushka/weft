@@ -3,7 +3,7 @@ use crate::kernel::Kernel;
 use crate::sandbox::{
     build_policy, detect_backend, plan_command, Backend, ExecutionPlan, SandboxMode,
 };
-use crate::scheduler::{JobOutcome, JobSpec};
+use crate::scheduler::{JobOutcome, JobSpec, StartedJob};
 use serde::Serialize;
 use serde_json::json;
 use std::io::Read;
@@ -157,6 +157,31 @@ pub fn execute_next_with_backend(
     let Some(started) = kernel.start_next(now_ms)? else {
         return Ok(None);
     };
+    execute_started(kernel, started, now_ms, backend).map(Some)
+}
+
+/// Start and execute one named queued job, leaving other queued jobs alone.
+pub fn execute_job(kernel: &mut Kernel, id: &str, now_ms: u64) -> Result<RunReport> {
+    execute_job_with_backend(kernel, id, now_ms, detect_backend())
+}
+
+/// Same as [`execute_job`], with an explicit sandbox backend choice.
+pub fn execute_job_with_backend(
+    kernel: &mut Kernel,
+    id: &str,
+    now_ms: u64,
+    backend: Option<Backend>,
+) -> Result<RunReport> {
+    let started = kernel.start_job(id, now_ms)?;
+    execute_started(kernel, started, now_ms, backend)
+}
+
+fn execute_started(
+    kernel: &mut Kernel,
+    started: StartedJob,
+    now_ms: u64,
+    backend: Option<Backend>,
+) -> Result<RunReport> {
     let spec = started.spec;
     let plan = match build_plan(kernel.workspace(), &spec, backend) {
         Ok(plan) => plan,
@@ -216,7 +241,7 @@ pub fn execute_next_with_backend(
         error: error.clone(),
     };
     let job = kernel.finish(&started.id, outcome, now_ms)?;
-    Ok(Some(RunReport {
+    Ok(RunReport {
         job_id: started.id,
         attempt: started.attempt,
         state: job.state.as_str().to_string(),
@@ -228,5 +253,5 @@ pub fn execute_next_with_backend(
         sandbox_enforced: plan.enforced,
         sandbox_note: plan.note,
         error,
-    }))
+    })
 }

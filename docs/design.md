@@ -41,7 +41,7 @@ queued --start--> running --success--> succeeded
 queued/running --cancel--> cancelled
 ```
 
-`start_next(now_ms)` selects the highest-priority queued job (ties broken by earliest `enqueued_seq`) whose `not_before_ms <= now_ms` and whose capability requests are entitled and have enough free budget for planned leases. It emits `job.started` with attempt count and leases, and clears the stored error. Retry backoff is `retry_backoff_ms * 2^(attempt-1)`, capped at a shift of 20.
+`start_next(now_ms)` selects the highest-priority queued job (ties broken by earliest `enqueued_seq`) whose `not_before_ms <= now_ms` and whose capability requests are entitled and have enough free budget for planned leases. It emits `job.started` with attempt count and leases, and clears the stored error. `start_job(id, now_ms)` and `executor::execute_job` perform the same admission for one named queued job without consuming other queued work. Retry backoff is `retry_backoff_ms * 2^(attempt-1)`, capped at a shift of 20.
 
 There is no internal ticker or sleep loop. A host wakes the scheduler on new events, completions, or the earliest `not_before_ms`. This keeps replay deterministic and avoids polling churn.
 

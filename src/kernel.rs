@@ -565,6 +565,57 @@ impl Kernel {
         }
     }
 
+    fn start_admitted(
+        &mut self,
+        id: &str,
+        attempt: u32,
+        leases: &[Lease],
+        now_ms: u64,
+    ) -> Result<StartedJob> {
+        self.commit(
+            "job.started",
+            json!({ "id": id, "attempt": attempt, "leases": leases }),
+            Some(now_ms),
+        )?;
+        let job = self.state.jobs.get(id).expect("started job exists");
+        Ok(StartedJob {
+            id: job.spec.id.clone(),
+            attempt,
+            spec: job.spec.clone(),
+        })
+    }
+
+    /// Start one named queued job if it is due and passes capability
+    /// admission. Used by hosts that execute a specific action rather than
+    /// draining the queue in priority order.
+    pub fn start_job(&mut self, id: &str, now_ms: u64) -> Result<StartedJob> {
+        let job = self
+            .job(id)
+            .ok_or_else(|| Error::UnknownJob(id.to_string()))?;
+        if job.state != JobState::Queued {
+            return Err(Error::InvalidState {
+                job: id.to_string(),
+                state: job.state.as_str().to_string(),
+                action: "start".into(),
+            });
+        }
+        if let Some(not_before) = job.not_before_ms {
+            if not_before > now_ms {
+                return Err(Error::InvalidInput(format!(
+                    "job {id} is not due until {not_before}"
+                )));
+            }
+        }
+        if let Some(reason) = self.blocked_reason(id)? {
+            return Err(Error::InvalidInput(format!("job {id} blocked: {reason}")));
+        }
+        let leases = self
+            .plan_leases(&job.spec.requires)
+            .ok_or_else(|| Error::InvalidInput(format!("job {id} cannot reserve leases")))?;
+        let attempt = job.attempts_started + 1;
+        self.start_admitted(id, attempt, &leases, now_ms)
+    }
+
     /// Pick the highest-priority (then oldest) queued, unlocked, capability-
     /// satisfied job, reserve its budget leases, and mark it running.
     pub fn start_next(&mut self, now_ms: u64) -> Result<Option<StartedJob>> {
@@ -597,17 +648,7 @@ impl Kernel {
         let Some((id, attempt, leases)) = candidate else {
             return Ok(None);
         };
-        self.commit(
-            "job.started",
-            json!({ "id": &id, "attempt": attempt, "leases": &leases }),
-            Some(now_ms),
-        )?;
-        let job = self.state.jobs.get(&id).expect("started job exists");
-        Ok(Some(StartedJob {
-            id: job.spec.id.clone(),
-            attempt,
-            spec: job.spec.clone(),
-        }))
+        self.start_admitted(&id, attempt, &leases, now_ms).map(Some)
     }
 
     pub fn finish(&mut self, id: &str, outcome: JobOutcome, now_ms: u64) -> Result<Job> {

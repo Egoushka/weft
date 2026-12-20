@@ -12,7 +12,7 @@ use tempfile::tempdir;
 use weft::capability::CapabilityRequest;
 use weft::client::Client;
 use weft::console;
-use weft::executor::execute_next_with_backend;
+use weft::executor::{execute_job_with_backend, execute_next_with_backend};
 use weft::hash::strip_sha256_prefix;
 use weft::protocol::{self, Request};
 use weft::sandbox::{
@@ -615,6 +615,26 @@ fn attempt_history_survives_replay() {
     assert_eq!(job.attempts[1].state, "failed");
     assert_eq!(job.attempts[1].output.as_deref(), Some(output_b.as_str()));
     kernel.verify().unwrap();
+}
+
+#[test]
+fn targeted_job_execution_leaves_other_jobs_queued() {
+    let dir = tempdir().unwrap();
+    let mut kernel = Kernel::open(dir.path()).unwrap();
+    let mut first = spec("first", Vec::new(), SandboxMode::None);
+    first.command = vec!["sh".into(), "-c".into(), "printf first".into()];
+    let mut second = spec("second", Vec::new(), SandboxMode::None);
+    second.command = vec!["sh".into(), "-c".into(), "printf second".into()];
+    kernel.enqueue(first).unwrap();
+    kernel.enqueue(second).unwrap();
+    let report = execute_job_with_backend(&mut kernel, "second", 100, None).unwrap();
+    assert_eq!(report.job_id, "second");
+    assert_eq!(report.state, "succeeded");
+    assert_eq!(kernel.job("first").unwrap().state, JobState::Queued);
+    assert_eq!(kernel.job("second").unwrap().state, JobState::Succeeded);
+    assert!(kernel.start_job("second", 200).is_err());
+    let report = execute_job_with_backend(&mut kernel, "first", 200, None).unwrap();
+    assert_eq!(report.job_id, "first");
 }
 
 #[test]
