@@ -27,7 +27,7 @@ cargo run -- --dir .weft-demo cap leases
 cargo run -- --dir .weft-demo verify
 ```
 
-`--sandbox required` refuses to run when no host sandbox backend is available; use `--sandbox auto` to fall back to direct execution with a report note, or `--sandbox none` to skip policy enforcement.
+`--sandbox required` refuses to run when no host sandbox backend is available; use `--sandbox auto` to fall back to direct execution with a report note, or `--sandbox none` to skip policy enforcement. `--dir` holds kernel state; add `--workspace REPO` to execute jobs with `$workspace` set to that checkout, and `--timeout-ms N` on `job add` to bound one attempt.
 
 Daemon and console:
 
@@ -61,7 +61,8 @@ Implemented:
 - SHA-256 CAS with atomic writes and byte verification
 - capability grants with kind, scope containment, revocation, and budget consumption
 - budget kinds require `max`; starting a job reserves per-job leases atomically in `job.started`, succeeds consume them, and retry/failure/cancel refund them
-- durable job queue with priority, ordering, `not_before`, retry backoff, cancellation, and capability admission
+- durable job queue with priority, ordering, `not_before`, per-attempt `timeout_ms` (process-group kill), retry backoff, cancellation, and capability admission; attempt history and failed-attempt CAS bundles survive replay
+- kernel state (`--dir`) is separate from the job workspace (`--workspace`), so `$workspace` resolves to a repository without putting events/CAS inside it
 - `job run-next` builds a sandbox policy from capability requests: `fs.read`/`fs.list` become read-only mounts, `fs.write` read-write mounts, `process.exec` gates/validates the executable and scope, and `net.connect`/`net.listen` map only wildcard network access (or no network namespace). Scope escapes, symlinks leaving `$workspace`, unsupported kinds, and scoped network requests are refused.
 - host adapter prefers `bwrap` (bubblewrap) with an empty root, cleared environment, `--unshare-all`, `--die-with-parent`, minimal read-only runtime binds, granted workspace mounts, `/proc`, `/dev`, and `/tmp`; a util-linux `unshare` user/mount/pid namespace fallback is selected only when its probe succeeds
 - `SandboxMode` (`none`, `auto`, `required`): `required` refuses with a sandbox error when no backend exists; `auto` records a fallback note and runs directly when no backend exists

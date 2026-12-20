@@ -75,6 +75,7 @@ fn status(kernel: &Kernel) -> Value {
     let count = |state: JobState| jobs.iter().filter(|j| j.state == state).count();
     json!({
         "dir": kernel.dir(),
+        "workspace": kernel.workspace(),
         "head": kernel.head(),
         "events": kernel.events().len(),
         "identity": kernel.identity_info(),

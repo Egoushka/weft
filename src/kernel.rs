@@ -5,7 +5,7 @@ use crate::capability::{
 use crate::cas::Cas;
 use crate::error::{Error, Result};
 use crate::event::{now_ms, Event, EventLog};
-use crate::scheduler::{Job, JobOutcome, JobSpec, JobState, StartedJob};
+use crate::scheduler::{AttemptRecord, Job, JobOutcome, JobSpec, JobState, StartedJob};
 use crate::sign::{Identity, IdentityInfo};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ struct State {
 /// CAS, capability grants with budget leases, and a replayable scheduler.
 pub struct Kernel {
     dir: PathBuf,
+    workspace: PathBuf,
     cas: Cas,
     log: EventLog,
     identity: Identity,
@@ -31,7 +32,18 @@ pub struct Kernel {
 impl Kernel {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
+        Self::open_with_workspace(&dir, &dir)
+    }
+
+    /// Open a kernel with its durable state in `dir` and job sandbox
+    /// workspaces rooted at `workspace`. `$workspace` scopes and relative job
+    /// paths resolve against `workspace`, never the state directory.
+    pub fn open_with_workspace(dir: impl AsRef<Path>, workspace: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        let workspace = workspace.as_ref().to_path_buf();
+        std::fs::create_dir_all(&workspace)?;
+        let workspace = std::fs::canonicalize(&workspace)?;
         let cas = Cas::new(dir.join("cas"))?;
         let log = EventLog::open(dir.join("events.jsonl"))?;
         let key_path = dir.join("identity.key");
@@ -56,6 +68,7 @@ impl Kernel {
         }
         let mut kernel = Self {
             dir,
+            workspace,
             cas,
             log,
             identity,
@@ -74,6 +87,10 @@ impl Kernel {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     pub fn key_path(&self) -> PathBuf {
@@ -106,12 +123,10 @@ impl Kernel {
     }
 
     fn commit(&mut self, kind: &str, payload: Value, at_ms: Option<u64>) -> Result<Event> {
-        let event = self.log.append(
-            kind,
-            payload,
-            at_ms.unwrap_or_else(now_ms),
-            Some(&self.identity),
-        )?;
+        let at_ms = at_ms.unwrap_or_else(now_ms);
+        let event = self
+            .log
+            .append(kind, payload, at_ms, Some(&self.identity))?;
         self.apply(&event)?;
         Ok(event)
     }
@@ -162,6 +177,7 @@ impl Kernel {
                     last_error: None,
                     enqueued_seq: event.seq,
                     leases: Vec::new(),
+                    attempts: Vec::new(),
                     spec,
                 };
                 self.state.jobs.insert(job.spec.id.clone(), job);
@@ -206,34 +222,66 @@ impl Kernel {
             }
             "job.retried" => {
                 let id: String = parse_field(event, "id")?;
+                let attempt: u32 = parse_field(event, "attempt")?;
                 let next: u64 = parse_field(event, "not_before_ms")?;
                 let error: String = parse_field(event, "error")?;
+                let exit_code: Option<i32> = parse_opt_field(event, "exit_code")?;
+                let output: Option<String> = parse_opt_field(event, "output")?;
                 let leases = self.take_job_leases(event, &id)?;
                 self.refund_leases(event, &leases)?;
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Queued;
                 job.not_before_ms = Some(next);
-                job.last_error = Some(error);
+                job.last_error = Some(error.clone());
+                job.attempts.push(AttemptRecord {
+                    attempt,
+                    state: "retried".into(),
+                    exit_code,
+                    output,
+                    error: Some(error),
+                    at_ms: event.at_ms,
+                });
             }
             "job.succeeded" => {
                 let id: String = parse_field(event, "id")?;
-                let output: Option<String> = parse_field(event, "output")?;
+                let attempt: u32 = parse_field(event, "attempt")?;
+                let exit_code: Option<i32> = parse_opt_field(event, "exit_code")?;
+                let output: Option<String> = parse_opt_field(event, "output")?;
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Succeeded;
-                job.output = output;
+                job.output = output.clone();
                 job.last_error = None;
                 job.not_before_ms = None;
                 // The budget reserved at start is now consumed permanently.
                 job.leases.clear();
+                job.attempts.push(AttemptRecord {
+                    attempt,
+                    state: "succeeded".into(),
+                    exit_code,
+                    output,
+                    error: None,
+                    at_ms: event.at_ms,
+                });
             }
             "job.failed" => {
                 let id: String = parse_field(event, "id")?;
+                let attempt: u32 = parse_field(event, "attempt")?;
                 let error: String = parse_field(event, "error")?;
+                let exit_code: Option<i32> = parse_opt_field(event, "exit_code")?;
+                let output: Option<String> = parse_opt_field(event, "output")?;
                 let leases = self.take_job_leases(event, &id)?;
                 self.refund_leases(event, &leases)?;
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Failed;
-                job.last_error = Some(error);
+                job.last_error = Some(error.clone());
+                job.attempts.push(AttemptRecord {
+                    attempt,
+                    state: "failed".into(),
+                    exit_code,
+                    output,
+                    error: Some(error),
+                    at_ms: event.at_ms,
+                });
             }
             "job.cancelled" => {
                 let id: String = parse_field(event, "id")?;
@@ -600,7 +648,8 @@ impl Kernel {
                     "attempt": attempt,
                     "not_before_ms": next,
                     "error": error,
-                    "exit_code": outcome.exit_code
+                    "exit_code": outcome.exit_code,
+                    "output": outcome.output
                 }),
                 Some(now_ms),
             )?;
@@ -612,7 +661,8 @@ impl Kernel {
                     "id": id,
                     "attempt": attempt,
                     "error": error,
-                    "exit_code": outcome.exit_code
+                    "exit_code": outcome.exit_code,
+                    "output": outcome.output
                 }),
                 Some(now_ms),
             )?;
@@ -648,6 +698,15 @@ fn parse_field<T: DeserializeOwned>(event: &Event, name: &str) -> Result<T> {
         .ok_or_else(|| corrupt(event, format!("{} payload missing {name}", event.kind)))?;
     serde_json::from_value(value.clone())
         .map_err(|e| corrupt(event, format!("{} payload field {name}: {e}", event.kind)))
+}
+
+fn parse_opt_field<T: DeserializeOwned>(event: &Event, name: &str) -> Result<Option<T>> {
+    match event.payload.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|e| corrupt(event, format!("{} payload field {name}: {e}", event.kind))),
+    }
 }
 
 fn corrupt(event: &Event, reason: String) -> Error {

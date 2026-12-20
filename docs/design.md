@@ -10,6 +10,8 @@ Key ids are `sha256:<hex of raw 32-byte public key>`; public keys and signatures
 
 `payload` is a JSON value serialized with stable struct order and sorted map keys. Before event hashes become an external contract, replace this with full RFC 8785 canonicalization, matching Keel.
 
+The kernel state directory (`--dir`) and the job workspace (`--workspace`) are separate. `$workspace` scopes, relative `cwd`, and sandbox mounts resolve against the workspace; events, identity, and CAS stay under `--dir`. `--workspace` defaults to `--dir` for compatibility.
+
 ## CAS
 
 Objects are stored by SHA-256 under `cas/objects/<first two hex>/<hash>`. Writes go to a temporary sibling and rename into place. Reads validate the hash format; `verify` re-hashes the bytes. The CAS is content-addressed, so duplicate puts are idempotent.
@@ -42,6 +44,8 @@ queued/running --cancel--> cancelled
 `start_next(now_ms)` selects the highest-priority queued job (ties broken by earliest `enqueued_seq`) whose `not_before_ms <= now_ms` and whose capability requests are entitled and have enough free budget for planned leases. It emits `job.started` with attempt count and leases, and clears the stored error. Retry backoff is `retry_backoff_ms * 2^(attempt-1)`, capped at a shift of 20.
 
 There is no internal ticker or sleep loop. A host wakes the scheduler on new events, completions, or the earliest `not_before_ms`. This keeps replay deterministic and avoids polling churn.
+
+`JobSpec.timeout_ms` (optional, positive) bounds one attempt. Jobs run as leaders of their own process group; on timeout the kernel kills the whole group, records `timed out after N ms`, stores whatever stdout/stderr arrived, and finishes the attempt as a failure (retryable if attempts remain). Every completed attempt appends an `AttemptRecord` (`attempt`, `state`, `exit_code`, `output`, `error`, `at_ms`) to the job, and retry/failure events carry the attempt's CAS output bundle hash so failed outputs remain inspectable after replay.
 
 ## Sandbox adapter
 

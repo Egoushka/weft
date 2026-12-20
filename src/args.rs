@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 pub struct Globals {
     pub dir: String,
+    pub workspace: Option<PathBuf>,
     pub socket: Option<PathBuf>,
 }
 
@@ -17,6 +18,7 @@ pub struct Globals {
 /// are never stolen by the client.
 pub fn split_global(args: Vec<String>) -> Result<(Globals, Vec<String>)> {
     let mut dir = std::env::var("WEFT_HOME").unwrap_or_else(|_| ".weft".to_string());
+    let mut workspace: Option<PathBuf> = None;
     let mut socket: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -32,6 +34,17 @@ pub fn split_global(args: Vec<String>) -> Result<(Globals, Vec<String>)> {
                 return Err(Error::InvalidInput("--dir needs a path".into()));
             }
             dir = value.to_string();
+        } else if arg == "--workspace" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| Error::InvalidInput("--workspace needs a path".into()))?;
+            workspace = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--workspace=") {
+            if value.is_empty() {
+                return Err(Error::InvalidInput("--workspace needs a path".into()));
+            }
+            workspace = Some(PathBuf::from(value));
         } else if arg == "--socket" {
             i += 1;
             let value = args
@@ -48,7 +61,14 @@ pub fn split_global(args: Vec<String>) -> Result<(Globals, Vec<String>)> {
         }
         i += 1;
     }
-    Ok((Globals { dir, socket }, args[i..].to_vec()))
+    Ok((
+        Globals {
+            dir,
+            workspace,
+            socket,
+        },
+        args[i..].to_vec(),
+    ))
 }
 
 /// Read the value following a flag, advancing `i` to the value.
@@ -147,6 +167,7 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
     let mut requires: Vec<CapabilityRequest> = Vec::new();
     let mut inputs: Vec<String> = Vec::new();
     let mut sandbox = SandboxMode::Auto;
+    let mut timeout_ms: Option<u64> = None;
     let mut i = 0;
     while i < opts.len() {
         match opts[i].as_str() {
@@ -174,6 +195,12 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
             "--require" => requires.push(parse_require(&take_value(opts, &mut i, "--require")?)?),
             "--input" => inputs.push(take_value(opts, &mut i, "--input")?),
             "--sandbox" => sandbox = SandboxMode::parse(&take_value(opts, &mut i, "--sandbox")?)?,
+            "--timeout-ms" => {
+                timeout_ms = Some(parse_value(
+                    &take_value(opts, &mut i, "--timeout-ms")?,
+                    "--timeout-ms",
+                )?)
+            }
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unknown job add option {other}"
@@ -197,6 +224,7 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
         not_before_ms,
         inputs,
         sandbox,
+        timeout_ms,
     })
 }
 

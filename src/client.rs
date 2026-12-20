@@ -15,9 +15,20 @@ pub enum Client {
 
 impl Client {
     pub fn open(dir: &Path, socket: Option<&Path>) -> Result<Self> {
+        Self::open_with_workspace(dir, None, socket)
+    }
+
+    pub fn open_with_workspace(
+        dir: &Path,
+        workspace: Option<&Path>,
+        socket: Option<&Path>,
+    ) -> Result<Self> {
         match socket {
             Some(path) => Ok(Client::Remote(path.to_path_buf())),
-            None => Ok(Client::Local(Box::new(Kernel::open(dir)?))),
+            None => Ok(Client::Local(Box::new(match workspace {
+                Some(workspace) => Kernel::open_with_workspace(dir, workspace)?,
+                None => Kernel::open(dir)?,
+            }))),
         }
     }
 

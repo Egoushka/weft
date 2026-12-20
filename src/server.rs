@@ -17,6 +17,10 @@ use std::thread;
 /// Serve until the process is stopped. Removes a stale socket file first but
 /// refuses to steal a socket that is still accepting connections.
 pub fn serve(dir: &Path, socket: &Path) -> Result<()> {
+    serve_with_workspace(dir, dir, socket)
+}
+
+pub fn serve_with_workspace(dir: &Path, workspace: &Path, socket: &Path) -> Result<()> {
     if let Some(parent) = socket.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -39,11 +43,15 @@ pub fn serve(dir: &Path, socket: &Path) -> Result<()> {
             )));
         }
     }
-    let kernel = Arc::new(Mutex::new(Kernel::open(dir)?));
+    let kernel = Arc::new(Mutex::new(Kernel::open_with_workspace(dir, workspace)?));
     let listener = UnixListener::bind(socket)?;
     println!(
         "{}",
-        serde_json::to_string(&json!({ "listening": socket, "dir": dir }))?
+        serde_json::to_string(&json!({
+            "listening": socket,
+            "dir": dir,
+            "workspace": workspace
+        }))?
     );
     std::io::stdout().flush()?;
     for connection in listener.incoming() {

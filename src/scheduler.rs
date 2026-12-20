@@ -30,6 +30,8 @@ pub struct JobSpec {
     pub inputs: Vec<String>,
     #[serde(default)]
     pub sandbox: SandboxMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 impl JobSpec {
@@ -44,6 +46,9 @@ impl JobSpec {
             return Err(Error::InvalidInput(
                 "max_attempts must be at least 1".into(),
             ));
+        }
+        if self.timeout_ms == Some(0) {
+            return Err(Error::InvalidInput("timeout_ms must be at least 1".into()));
         }
         if let Some(cwd) = &self.cwd {
             validate_relative_path(cwd)?;
@@ -93,6 +98,16 @@ impl JobState {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AttemptRecord {
+    pub attempt: u32,
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub at_ms: u64,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Job {
     pub spec: JobSpec,
@@ -104,6 +119,8 @@ pub struct Job {
     pub enqueued_seq: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leases: Vec<Lease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<AttemptRecord>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

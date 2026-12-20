@@ -3,9 +3,11 @@ use std::fs;
 use std::io::{BufRead, BufReader, Cursor};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 use tempfile::tempdir;
 use weft::capability::CapabilityRequest;
 use weft::client::Client;
@@ -32,6 +34,7 @@ fn spec(id: &str, requires: Vec<CapabilityRequest>, sandbox: SandboxMode) -> Job
         not_before_ms: None,
         inputs: Vec::new(),
         sandbox,
+        timeout_ms: None,
     }
 }
 
@@ -504,6 +507,114 @@ fn executor_refuses_required_sandbox_and_auto_falls_back() {
     assert!(report.sandbox_note.unwrap().contains("fell back"));
     let stdout_hash = strip_sha256_prefix(report.stdout.as_deref().unwrap());
     assert_eq!(kernel.cas().get(stdout_hash).unwrap(), b"sandboxed");
+}
+
+#[test]
+fn workspace_is_separate_from_state_dir() {
+    let state = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let sub = workspace.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let mut kernel = Kernel::open_with_workspace(state.path(), workspace.path()).unwrap();
+    assert_eq!(kernel.dir(), state.path());
+    assert_eq!(
+        kernel.workspace(),
+        fs::canonicalize(workspace.path()).unwrap().as_path()
+    );
+    let mut job = spec("cwd", Vec::new(), SandboxMode::None);
+    job.cwd = Some("sub".into());
+    job.command = vec!["sh".into(), "-c".into(), "pwd".into()];
+    kernel.enqueue(job).unwrap();
+    let report = execute_next_with_backend(&mut kernel, 100, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.state, "succeeded");
+    let hash = strip_sha256_prefix(report.stdout.as_deref().unwrap());
+    let stdout = String::from_utf8(kernel.cas().get(hash).unwrap()).unwrap();
+    assert_eq!(
+        Path::new(stdout.trim()),
+        fs::canonicalize(&sub).unwrap().as_path()
+    );
+    assert!(!state.path().join("sub").exists());
+    assert!(state.path().join("events.jsonl").exists());
+}
+
+#[test]
+fn executor_enforces_timeout_and_keeps_attempt_bundle() {
+    let dir = tempdir().unwrap();
+    let mut kernel = Kernel::open(dir.path()).unwrap();
+    let mut job = spec("slow", Vec::new(), SandboxMode::None);
+    job.command = vec!["sh".into(), "-c".into(), "sleep 5; printf done".into()];
+    job.timeout_ms = Some(40);
+    kernel.enqueue(job).unwrap();
+    let started = Instant::now();
+    let report = execute_next_with_backend(&mut kernel, 100, None)
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed().as_secs() < 3);
+    assert_eq!(report.state, "failed");
+    assert_eq!(report.exit_code, None);
+    assert!(report.error.unwrap().contains("timed out after 40 ms"));
+    let job = kernel.job("slow").unwrap().clone();
+    assert_eq!(job.attempts.len(), 1);
+    assert_eq!(job.attempts[0].state, "failed");
+    assert!(job.attempts[0].output.is_some());
+    let output_hash = strip_sha256_prefix(job.attempts[0].output.as_deref().unwrap());
+    let bundle: Value = serde_json::from_slice(&kernel.cas().get(output_hash).unwrap()).unwrap();
+    assert_eq!(bundle["exitCode"], Value::Null);
+}
+
+#[test]
+fn attempt_history_survives_replay() {
+    let dir = tempdir().unwrap();
+    let mut job = spec("retry", Vec::new(), SandboxMode::None);
+    job.max_attempts = 2;
+    let output_a = format!("sha256:{}", "a".repeat(64));
+    let output_b = format!("sha256:{}", "b".repeat(64));
+    {
+        let mut kernel = Kernel::open(dir.path()).unwrap();
+        kernel.enqueue(job).unwrap();
+        kernel.start_next(100).unwrap().unwrap();
+        kernel
+            .finish(
+                "retry",
+                JobOutcome {
+                    success: false,
+                    exit_code: Some(1),
+                    output: Some(output_a.clone()),
+                    error: Some("first".into()),
+                },
+                100,
+            )
+            .unwrap();
+        kernel.start_next(100).unwrap().unwrap();
+        let failed = kernel
+            .finish(
+                "retry",
+                JobOutcome {
+                    success: false,
+                    exit_code: Some(2),
+                    output: Some(output_b.clone()),
+                    error: Some("second".into()),
+                },
+                101,
+            )
+            .unwrap();
+        assert_eq!(failed.attempts.len(), 2);
+        assert_eq!(
+            failed.attempts[0].output.as_deref(),
+            Some(output_a.as_str())
+        );
+    }
+    let kernel = Kernel::open(dir.path()).unwrap();
+    let job = kernel.job("retry").unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.attempts.len(), 2);
+    assert_eq!(job.attempts[0].state, "retried");
+    assert_eq!(job.attempts[0].output.as_deref(), Some(output_a.as_str()));
+    assert_eq!(job.attempts[1].state, "failed");
+    assert_eq!(job.attempts[1].output.as_deref(), Some(output_b.as_str()));
+    kernel.verify().unwrap();
 }
 
 #[test]

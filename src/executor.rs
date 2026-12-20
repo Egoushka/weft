@@ -6,8 +6,12 @@ use crate::sandbox::{
 use crate::scheduler::{JobOutcome, JobSpec};
 use serde::Serialize;
 use serde_json::json;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// What one executed job produced. The full stdout/stderr bytes live in the
 /// CAS; the report and the job output point at their content hashes.
@@ -24,6 +28,97 @@ pub struct RunReport {
     pub sandbox_enforced: bool,
     pub sandbox_note: Option<String>,
     pub error: Option<String>,
+}
+
+type CommandResult = (bool, Option<i32>, Vec<u8>, Vec<u8>, Option<String>);
+
+fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+fn terminate_process_group(child: &mut Child) {
+    let pgid = child.id() as i32;
+    // Every job runs as the leader of its own process group, so a shell's
+    // children cannot outlive a timeout or keep the output pipes open.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_command(mut command: Command, timeout_ms: Option<u64>) -> CommandResult {
+    command.process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return (
+                false,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!("spawn failed: {error}")),
+            )
+        }
+    };
+    let stdout = read_pipe(child.stdout.take());
+    let stderr = read_pipe(child.stderr.take());
+
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => {
+                terminate_process_group(&mut child);
+                break None;
+            }
+        }
+        if timeout_ms.is_some() && deadline.is_some_and(|at| Instant::now() >= at) {
+            timed_out = true;
+            terminate_process_group(&mut child);
+            break None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let stdout_bytes = stdout.join().unwrap_or_default();
+    let stderr_bytes = stderr.join().unwrap_or_default();
+
+    match status {
+        Some(status) if status.success() => (true, status.code(), stdout_bytes, stderr_bytes, None),
+        Some(status) => {
+            let exit_code = status.code();
+            let error = match exit_code {
+                Some(code) => format!("exit {code}"),
+                None => "terminated by signal".to_string(),
+            };
+            (false, exit_code, stdout_bytes, stderr_bytes, Some(error))
+        }
+        None if timed_out => {
+            let ms = timeout_ms.unwrap_or_default();
+            (
+                false,
+                None,
+                stdout_bytes,
+                stderr_bytes,
+                Some(format!("timed out after {ms} ms")),
+            )
+        }
+        None => (
+            false,
+            None,
+            stdout_bytes,
+            stderr_bytes,
+            Some("failed to wait for child".into()),
+        ),
+    }
 }
 
 fn build_plan(workspace: &Path, spec: &JobSpec, backend: Option<Backend>) -> Result<ExecutionPlan> {
@@ -63,7 +158,7 @@ pub fn execute_next_with_backend(
         return Ok(None);
     };
     let spec = started.spec;
-    let plan = match build_plan(kernel.dir(), &spec, backend) {
+    let plan = match build_plan(kernel.workspace(), &spec, backend) {
         Ok(plan) => plan,
         Err(error) => {
             let message = error.to_string();
@@ -88,36 +183,16 @@ pub fn execute_next_with_backend(
     let mut command = Command::new(program);
     command.args(&plan.argv[1..]);
     let working_dir = match &spec.cwd {
-        Some(rel) => kernel.dir().join(rel),
-        None => kernel.dir().to_path_buf(),
+        Some(rel) => kernel.workspace().join(rel),
+        None => kernel.workspace().to_path_buf(),
     };
     command.current_dir(working_dir);
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
 
-    let (success, exit_code, stdout_bytes, stderr_bytes, error) = match command.output() {
-        Ok(output) => {
-            let success = output.status.success();
-            let exit_code = output.status.code();
-            let error = if success {
-                None
-            } else {
-                Some(match exit_code {
-                    Some(code) => format!("exit {code}"),
-                    None => "terminated by signal".to_string(),
-                })
-            };
-            (success, exit_code, output.stdout, output.stderr, error)
-        }
-        Err(e) => (
-            false,
-            None,
-            Vec::new(),
-            Vec::new(),
-            Some(format!("spawn failed: {e}")),
-        ),
-    };
+    let (success, exit_code, stdout_bytes, stderr_bytes, error) =
+        run_command(command, spec.timeout_ms);
 
     let stdout_hash = kernel.cas().put(&stdout_bytes)?;
     let stderr_hash = kernel.cas().put(&stderr_bytes)?;

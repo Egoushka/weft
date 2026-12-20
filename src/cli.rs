@@ -24,19 +24,21 @@ pub fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let dir = Path::new(&globals.dir);
+    let workspace = globals.workspace.as_deref();
     match rest[0].as_str() {
         "serve" => {
             let socket = serve_socket(&rest[1..], globals.socket)?;
-            server::serve(dir, &socket)
+            server::serve_with_workspace(dir, workspace.unwrap_or(dir), &socket)
         }
         "console" => {
-            let client = Client::open(dir, globals.socket.as_deref())?;
+            let client = Client::open_with_workspace(dir, workspace, globals.socket.as_deref())?;
             console::run(client)
         }
         "keygen" => keygen_command(&rest[1..]),
         "manifest" => manifest_command(dir, &rest[1..]),
         _ => {
-            let mut client = Client::open(dir, globals.socket.as_deref())?;
+            let mut client =
+                Client::open_with_workspace(dir, workspace, globals.socket.as_deref())?;
             command(&mut client, &rest)
         }
     }
@@ -413,7 +415,10 @@ fn print_help() {
     println!(
         "weft - console client for the Weft kernel (OS-2)\n\
          \n\
-         usage: weft [--dir DIR] [--socket PATH] <command> ...\n\
+         usage: weft [--dir DIR] [--workspace DIR] [--socket PATH] <command> ...\n\
+         \n\
+         (state lives in --dir; $workspace and relative job paths resolve\n\
+         against --workspace, which defaults to --dir)\n\
          \n\
          core:\n\
            init                       create or open the state directory\n\
@@ -441,7 +446,7 @@ fn print_help() {
          jobs:\n\
            job add [options] -- <argv...>\n\
              --id ID --priority N --max-attempts N --backoff-ms N\n\
-             --cwd REL --not-before MS --input PATH\n\
+             --cwd REL --not-before MS --input PATH --timeout-ms N\n\
              --sandbox none|auto|required\n\
              --require KIND[:SCOPE][@MAX]   (repeatable)\n\
            job list | job show ID\n\
