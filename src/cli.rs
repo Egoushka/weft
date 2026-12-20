@@ -1,17 +1,19 @@
-use crate::capability::{validate_request, CapabilityRequest};
+use crate::args::{self, parse_value, take_value};
+use crate::client::Client;
+use crate::codec::{b64_decode, b64_encode};
+use crate::console;
 use crate::error::{Error, Result};
-use crate::event::now_ms;
-use crate::executor::execute_next;
-use crate::hash::{is_hash_hex, strip_sha256_prefix};
-use crate::kernel::Kernel;
-use crate::scheduler::{JobOutcome, JobSpec, StartedJob};
-use serde::Serialize;
-use serde_json::json;
+use crate::ops;
+use crate::server;
+use crate::sign::{sign_manifest, verify_manifest, Identity};
+use crate::Kernel;
+use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 pub fn run(args: Vec<String>) -> Result<()> {
-    let (dir, rest) = split_global(args)?;
+    let (globals, rest) = args::split_global(args)?;
     if rest.is_empty()
         || matches!(
             rest.first().map(String::as_str),
@@ -21,60 +23,67 @@ pub fn run(args: Vec<String>) -> Result<()> {
         print_help();
         return Ok(());
     }
-    let mut kernel = Kernel::open(&dir)?;
+    let dir = Path::new(&globals.dir);
     match rest[0].as_str() {
-        "init" => print_pretty(&json!({
-            "dir": &dir,
-            "events": kernel.events().len(),
-            "head": kernel.head()
-        })),
-        "verify" => print_pretty(&json!({
-            "ok": true,
-            "events": kernel.verify(),
-            "head": kernel.head()
-        })),
+        "serve" => {
+            let socket = serve_socket(&rest[1..], globals.socket)?;
+            server::serve(dir, &socket)
+        }
+        "console" => {
+            let client = Client::open(dir, globals.socket.as_deref())?;
+            console::run(client)
+        }
+        "keygen" => keygen_command(&rest[1..]),
+        "manifest" => manifest_command(dir, &rest[1..]),
+        _ => {
+            let mut client = Client::open(dir, globals.socket.as_deref())?;
+            command(&mut client, &rest)
+        }
+    }
+}
+
+fn serve_socket(args: &[String], global: Option<PathBuf>) -> Result<PathBuf> {
+    let mut socket = global;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => socket = Some(PathBuf::from(take_value(args, &mut i, "--socket")?)),
+            other => return Err(Error::InvalidInput(format!("unknown serve option {other}"))),
+        }
+        i += 1;
+    }
+    socket.ok_or_else(|| Error::InvalidInput("serve needs --socket PATH".into()))
+}
+
+fn command(client: &mut Client, rest: &[String]) -> Result<()> {
+    match rest[0].as_str() {
+        "init" => print_pretty(&client.call("init", json!({}))?),
+        "status" => print_pretty(&client.call("status", json!({}))?),
+        "identity" => print_pretty(&client.call("identity", json!({}))?),
+        "verify" => print_pretty(&client.call("verify", json!({}))?),
         "log" => {
-            for event in kernel.events() {
-                println!("{}", serde_json::to_string(event)?);
+            let events = client.call("log", json!({}))?;
+            if let Some(items) = events.as_array() {
+                for event in items {
+                    println!("{}", serde_json::to_string(event)?);
+                }
             }
             Ok(())
         }
-        "cas" => cas_command(&mut kernel, &rest[1..]),
-        "cap" => cap_command(&mut kernel, &rest[1..]),
-        "job" => job_command(&mut kernel, &rest[1..]),
-        "run-next" => run_next(&mut kernel, &rest[1..]),
+        "cas" => cas_command(client, &rest[1..]),
+        "cap" => cap_command(client, &rest[1..]),
+        "job" => job_command(client, &rest[1..]),
+        "run-next" => {
+            let now = args::now_from_args(&rest[1..])?;
+            print_pretty(&client.call("run.next", json!({ "now": now }))?)
+        }
         other => Err(Error::InvalidInput(format!(
             "unknown command {other}; run `weft help`"
         ))),
     }
 }
 
-fn split_global(args: Vec<String>) -> Result<(String, Vec<String>)> {
-    let mut dir = std::env::var("WEFT_HOME").unwrap_or_else(|_| ".weft".to_string());
-    let mut rest = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--dir" {
-            i += 1;
-            let value = args
-                .get(i)
-                .ok_or_else(|| Error::InvalidInput("--dir needs a path".into()))?;
-            dir = value.clone();
-        } else if let Some(value) = arg.strip_prefix("--dir=") {
-            if value.is_empty() {
-                return Err(Error::InvalidInput("--dir needs a path".into()));
-            }
-            dir = value.to_string();
-        } else {
-            rest.push(arg.clone());
-        }
-        i += 1;
-    }
-    Ok((dir, rest))
-}
-
-fn cas_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
+fn cas_command(client: &mut Client, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("put") => {
             let bytes = match args.get(1).map(String::as_str) {
@@ -85,16 +94,24 @@ fn cas_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
                 }
                 Some(path) => fs::read(path)?,
             };
-            let hash = kernel.cas().put(&bytes)?;
-            println!("sha256:{hash}");
+            let hash = client.call("cas.put", json!({ "data": b64_encode(&bytes) }))?;
+            let hash = hash
+                .as_str()
+                .ok_or_else(|| Error::InvalidInput("cas.put returned non-string".into()))?;
+            println!("{hash}");
             Ok(())
         }
         Some("get") => {
             let raw = args
                 .get(1)
                 .ok_or_else(|| Error::InvalidInput("cas get needs a hash".into()))?;
-            let hash = normalize_hash(raw)?;
-            let bytes = kernel.cas().get(&hash)?;
+            let hash = args::normalize_hash(raw)?;
+            let result = client.call("cas.get", json!({ "hash": hash }))?;
+            let data = result
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::InvalidInput("cas.get returned no data".into()))?;
+            let bytes = b64_decode(data)?;
             if args.get(2).map(String::as_str) == Some("--out") {
                 let path = args
                     .get(3)
@@ -109,15 +126,16 @@ fn cas_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
             let raw = args
                 .get(1)
                 .ok_or_else(|| Error::InvalidInput("cas has needs a hash".into()))?;
-            let hash = normalize_hash(raw)?;
-            println!("{}", kernel.cas().has(&hash));
+            let hash = args::normalize_hash(raw)?;
+            let has = client.call("cas.has", json!({ "hash": hash }))?;
+            println!("{}", has.as_bool().unwrap_or(false));
             Ok(())
         }
         _ => Err(Error::InvalidInput("usage: cas put|get|has ...".into())),
     }
 }
 
-fn cap_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
+fn cap_command(client: &mut Client, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("grant") => {
             let mut kind: Option<String> = None;
@@ -140,16 +158,19 @@ fn cap_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
                 i += 1;
             }
             let kind = kind.ok_or_else(|| Error::InvalidInput("cap grant needs --kind".into()))?;
-            let grant = kernel.grant(&kind, scope, max)?;
+            let grant = client.call(
+                "cap.grant",
+                json!({ "kind": kind, "scope": scope, "max": max }),
+            )?;
             print_pretty(&grant)
         }
-        Some("list") => print_pretty(&kernel.grants()),
+        Some("list") => print_pretty(&client.call("cap.list", json!({}))?),
+        Some("leases") => print_pretty(&client.call("cap.leases", json!({}))?),
         Some("revoke") => {
             let id = args
                 .get(1)
                 .ok_or_else(|| Error::InvalidInput("cap revoke needs an id".into()))?;
-            let grant = kernel.revoke_grant(id)?;
-            print_pretty(&grant)
+            print_pretty(&client.call("cap.revoke", json!({ "id": id }))?)
         }
         Some("consume") => {
             let id = args
@@ -175,118 +196,66 @@ fn cap_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
             }
             let amount =
                 amount.ok_or_else(|| Error::InvalidInput("cap consume needs --amount".into()))?;
-            let grant = kernel.consume(id, amount)?;
-            print_pretty(&grant)
+            print_pretty(&client.call("cap.consume", json!({ "id": id, "amount": amount }))?)
         }
         _ => Err(Error::InvalidInput(
-            "usage: cap grant|list|revoke|consume ...".into(),
+            "usage: cap grant|list|leases|revoke|consume ...".into(),
         )),
     }
 }
 
-fn job_command(kernel: &mut Kernel, args: &[String]) -> Result<()> {
+fn job_command(client: &mut Client, args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
-        Some("add") => job_add(kernel, &args[1..]),
-        Some("list") => print_pretty(&kernel.jobs()),
+        Some("add") => job_add(client, &args[1..]),
+        Some("list") => print_pretty(&client.call("job.list", json!({}))?),
         Some("show") => {
             let id = args
                 .get(1)
                 .ok_or_else(|| Error::InvalidInput("job show needs an id".into()))?;
-            let job = kernel
-                .job(id)
-                .cloned()
-                .ok_or_else(|| Error::UnknownJob(id.clone()))?;
-            let missing = kernel.missing_requirements(&job.spec.requires);
-            print_pretty(&json!({ "job": job, "missing_requirements": missing }))
+            print_pretty(&client.call("job.show", json!({ "id": id }))?)
         }
         Some("start") => {
-            let now = now_from_args(&args[1..])?;
-            let started: Option<StartedJob> = kernel.start_next(now)?;
-            print_pretty(&started)
+            let now = args::now_from_args(&args[1..])?;
+            print_pretty(&client.call("job.start", json!({ "now": now }))?)
         }
-        Some("run-next") => run_next(kernel, &args[1..]),
-        Some("finish") => job_finish(kernel, &args[1..]),
-        Some("cancel") => job_cancel(kernel, &args[1..]),
+        Some("run-next") => {
+            let now = args::now_from_args(&args[1..])?;
+            print_pretty(&client.call("run.next", json!({ "now": now }))?)
+        }
+        Some("finish") => job_finish(client, &args[1..]),
+        Some("cancel") => job_cancel(client, &args[1..]),
         _ => Err(Error::InvalidInput(
             "usage: job add|list|show|start|run-next|finish|cancel ...".into(),
         )),
     }
 }
 
-fn job_add(kernel: &mut Kernel, args: &[String]) -> Result<()> {
-    let pos = args
-        .iter()
-        .position(|arg| arg == "--")
-        .ok_or_else(|| Error::InvalidInput("job add needs -- <command...>".into()))?;
-    let (opts, tail) = args.split_at(pos);
-    let command = &tail[1..];
-    if command.is_empty() {
-        return Err(Error::InvalidInput(
-            "job add needs a command after --".into(),
-        ));
-    }
-    let mut id: Option<String> = None;
-    let mut priority = 0i32;
-    let mut max_attempts = 1u32;
-    let mut retry_backoff_ms = 0u64;
-    let mut cwd: Option<String> = None;
-    let mut not_before_ms: Option<u64> = None;
-    let mut requires: Vec<CapabilityRequest> = Vec::new();
-    let mut inputs: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < opts.len() {
-        match opts[i].as_str() {
-            "--id" => id = Some(take_value(opts, &mut i, "--id")?),
-            "--priority" => {
-                priority = parse_value(&take_value(opts, &mut i, "--priority")?, "--priority")?
-            }
-            "--max-attempts" => {
-                max_attempts = parse_value(
-                    &take_value(opts, &mut i, "--max-attempts")?,
-                    "--max-attempts",
-                )?
-            }
-            "--backoff-ms" => {
-                retry_backoff_ms =
-                    parse_value(&take_value(opts, &mut i, "--backoff-ms")?, "--backoff-ms")?
-            }
-            "--cwd" => cwd = Some(take_value(opts, &mut i, "--cwd")?),
-            "--not-before" => {
-                not_before_ms = Some(parse_value(
-                    &take_value(opts, &mut i, "--not-before")?,
-                    "--not-before",
-                )?)
-            }
-            "--require" => requires.push(parse_require(&take_value(opts, &mut i, "--require")?)?),
-            "--input" => inputs.push(take_value(opts, &mut i, "--input")?),
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unknown job add option {other}"
-                )))
-            }
-        }
-        i += 1;
-    }
-    let id = match id {
-        Some(id) => id,
-        None => next_job_id(kernel),
-    };
-    let spec = JobSpec {
-        id,
-        command: command.to_vec(),
-        cwd,
-        requires,
-        priority,
-        max_attempts,
-        retry_backoff_ms,
-        not_before_ms,
-        inputs,
-    };
-    let job = kernel.enqueue(spec)?;
+fn existing_job_ids(client: &mut Client) -> Result<Vec<String>> {
+    let jobs = client.call("job.list", json!({}))?;
+    Ok(jobs
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|job| {
+                    job.get("spec")
+                        .and_then(|spec| spec.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn job_add(client: &mut Client, args: &[String]) -> Result<()> {
+    let existing = existing_job_ids(client)?;
+    let spec = args::parse_job_add(args, &existing)?;
+    let job = client.call("job.add", json!({ "job": spec }))?;
     print_pretty(&job)
 }
 
-fn job_finish(kernel: &mut Kernel, args: &[String]) -> Result<()> {
+fn job_finish(client: &mut Client, args: &[String]) -> Result<()> {
     let id = args
         .first()
         .ok_or_else(|| Error::InvalidInput("job finish needs an id".into()))?;
@@ -315,23 +284,28 @@ fn job_finish(kernel: &mut Kernel, args: &[String]) -> Result<()> {
     let success = success
         .ok_or_else(|| Error::InvalidInput("job finish needs --success or --fail".into()))?;
     let output = match output_file {
-        Some(path) => Some(format!("sha256:{}", kernel.cas().put(&fs::read(path)?)?)),
+        Some(path) => {
+            let bytes = fs::read(path)?;
+            let hash = client.call("cas.put", json!({ "data": b64_encode(&bytes) }))?;
+            Some(hash)
+        }
         None => None,
     };
-    let job = kernel.finish(
-        id,
-        JobOutcome {
-            success,
-            exit_code: exit,
-            output,
-            error,
-        },
-        now.unwrap_or_else(now_ms),
+    let job = client.call(
+        "job.finish",
+        json!({
+            "id": id,
+            "success": success,
+            "exit_code": exit,
+            "output": output,
+            "error": error,
+            "now": now
+        }),
     )?;
     print_pretty(&job)
 }
 
-fn job_cancel(kernel: &mut Kernel, args: &[String]) -> Result<()> {
+fn job_cancel(client: &mut Client, args: &[String]) -> Result<()> {
     let id = args
         .first()
         .ok_or_else(|| Error::InvalidInput("job cancel needs an id".into()))?;
@@ -350,97 +324,110 @@ fn job_cancel(kernel: &mut Kernel, args: &[String]) -> Result<()> {
         }
         i += 1;
     }
-    let job = kernel.cancel(id, reason, now.unwrap_or_else(now_ms))?;
+    let job = client.call(
+        "job.cancel",
+        json!({ "id": id, "reason": reason, "now": now }),
+    )?;
     print_pretty(&job)
 }
 
-fn run_next(kernel: &mut Kernel, args: &[String]) -> Result<()> {
-    let now = now_from_args(args)?;
-    let report = execute_next(kernel, now)?;
-    print_pretty(&report)
-}
-
-fn now_from_args(args: &[String]) -> Result<u64> {
-    let mut now = now_ms();
+fn keygen_command(args: &[String]) -> Result<()> {
+    let mut out: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--now" {
-            now = parse_value(&take_value(args, &mut i, "--now")?, "--now")?;
-        } else {
-            return Err(Error::InvalidInput(format!("unknown option {}", args[i])));
+        match args[i].as_str() {
+            "--out" => out = Some(take_value(args, &mut i, "--out")?),
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unknown keygen option {other}"
+                )))
+            }
         }
         i += 1;
     }
-    Ok(now)
+    let path = out.unwrap_or_else(|| "identity.key".to_string());
+    let identity = Identity::generate()?;
+    identity.save_new(Path::new(&path))?;
+    print_pretty(&identity.info())
 }
 
-fn parse_require(text: &str) -> Result<CapabilityRequest> {
-    let (base, max) = match text.rsplit_once('@') {
-        Some((base, max)) => (base, Some(parse_value::<f64>(max, "--require max")?)),
-        None => (text, None),
-    };
-    let (kind, scope) = match base.split_once(':') {
-        Some((kind, scope)) => (kind, Some(scope.to_string())),
-        None => (base, None),
-    };
-    let request = CapabilityRequest {
-        kind: kind.to_string(),
-        scope,
-        max,
-    };
-    validate_request(&request)?;
-    Ok(request)
-}
-
-fn next_job_id(kernel: &Kernel) -> String {
-    let mut n = kernel.jobs().len() + 1;
-    loop {
-        let candidate = format!("job-{n}");
-        if kernel.job(&candidate).is_none() {
-            return candidate;
+fn read_json_input(path: Option<&String>) -> Result<Value> {
+    let raw = match path.map(String::as_str) {
+        None | Some("-") => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
         }
-        n += 1;
+        Some(path) => fs::read_to_string(path)?,
+    };
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn manifest_command(dir: &Path, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("sign") => {
+            let input = args.get(1);
+            let body = read_json_input(input)?;
+            let kernel = Kernel::open(dir)?;
+            let envelope = sign_manifest(&body, kernel.identity())?;
+            print_pretty(&envelope)
+        }
+        Some("verify") => {
+            let path = args.get(1).ok_or_else(|| {
+                Error::InvalidInput("manifest verify needs an envelope file".into())
+            })?;
+            let mut key: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--key" => key = Some(take_value(args, &mut i, "--key")?),
+                    other => {
+                        return Err(Error::InvalidInput(format!(
+                            "unknown manifest verify option {other}"
+                        )))
+                    }
+                }
+                i += 1;
+            }
+            let envelope = read_json_input(Some(path))?;
+            let verified = verify_manifest(&envelope, key.as_deref())?;
+            print_pretty(&json!({
+                "ok": true,
+                "key": verified.key,
+                "key_id": verified.key_id,
+                "digest": verified.digest
+            }))
+        }
+        _ => Err(Error::InvalidInput(
+            "usage: manifest sign [FILE|-] | manifest verify ENVELOPE [--key KEY]".into(),
+        )),
     }
 }
 
-fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| Error::InvalidInput(format!("{flag} needs a value")))
-}
-
-fn parse_value<T>(text: &str, flag: &str) -> Result<T>
-where
-    T: std::str::FromStr,
-{
-    text.parse::<T>()
-        .map_err(|_| Error::InvalidInput(format!("invalid {flag}: {text}")))
-}
-
-fn normalize_hash(value: &str) -> Result<String> {
-    let hash = strip_sha256_prefix(value.trim());
-    if !is_hash_hex(hash) {
-        return Err(Error::InvalidInput(format!("not a sha256 hash: {value}")));
-    }
-    Ok(hash.to_string())
-}
-
-fn print_pretty<T: Serialize>(value: &T) -> Result<()> {
+fn print_pretty<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
 fn print_help() {
     println!(
-        "weft - console client for the Weft kernel (OS-1)\n\
+        "weft - console client for the Weft kernel (OS-2)\n\
          \n\
-         usage: weft [--dir DIR] <command> ...\n\
+         usage: weft [--dir DIR] [--socket PATH] <command> ...\n\
          \n\
          core:\n\
            init                       create or open the state directory\n\
-           verify                     verify the event-log hash chain\n\
+           status                     kernel summary\n\
+           identity                   show the state signing identity\n\
+           verify                     verify hash chain and event signatures\n\
            log                        print the event log as JSON Lines\n\
+           console                    interactive console shell\n\
+           keygen [--out FILE]        create an Ed25519 identity.key (0600)\n\
+           manifest sign [FILE|-]     sign a JSON manifest envelope\n\
+           manifest verify ENVELOPE [--key KEY]\n\
+         \n\
+         daemon:\n\
+           serve --socket PATH        serve JSON Lines over a Unix socket\n\
          \n\
          cas:\n\
            cas put [FILE|-]           store bytes, print sha256:<hex>\n\
@@ -449,20 +436,28 @@ fn print_help() {
          \n\
          capabilities:\n\
            cap grant --kind KIND [--scope SCOPE] [--max N]\n\
-           cap list | cap revoke ID | cap consume ID --amount N\n\
+           cap list | cap leases | cap revoke ID | cap consume ID --amount N\n\
          \n\
          jobs:\n\
            job add [options] -- <argv...>\n\
              --id ID --priority N --max-attempts N --backoff-ms N\n\
              --cwd REL --not-before MS --input PATH\n\
+             --sandbox none|auto|required\n\
              --require KIND[:SCOPE][@MAX]   (repeatable)\n\
            job list | job show ID\n\
            job start [--now MS]       mark the next eligible job running\n\
-           job run-next [--now MS]    start and execute the next eligible job\n\
+           job run-next [--now MS]    start and execute under sandbox policy\n\
            job finish ID (--success|--fail) [--exit N] [--output-file FILE]\n\
              [--error TEXT] [--now MS]\n\
            job cancel ID [--reason TEXT] [--now MS]\n\
          \n\
-         state directory: --dir PATH or WEFT_HOME (default .weft)"
+         state directory: --dir PATH or WEFT_HOME (default .weft)\n\
+         remote client: --socket PATH (or start with `serve --socket PATH`)"
     );
+}
+
+// Keep the validate_requests helper reachable for downstream users of the crate.
+#[allow(dead_code)]
+fn _validate_requests(requests: &[crate::capability::CapabilityRequest]) -> Result<()> {
+    ops::validate_requests(requests)
 }

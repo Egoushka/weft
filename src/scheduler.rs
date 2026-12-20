@@ -1,13 +1,15 @@
-use crate::capability::{validate_request, CapabilityRequest};
+use crate::capability::{validate_request, CapabilityRequest, Lease};
 use crate::error::{Error, Result};
+use crate::sandbox::SandboxMode;
 use serde::{Deserialize, Serialize};
 
 fn default_max_attempts() -> u32 {
     1
 }
 
-/// What a caller asks the scheduler to run. The scheduler is capability-gated
-/// and durable; OS-1 does not pretend that these checks are an OS sandbox.
+/// What a caller asks the scheduler to run. Admission is capability-gated;
+/// `sandbox` selects whether the OS-2 executor enforces the same policy via a
+/// host adapter (`none`, `auto`, or `required`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct JobSpec {
     pub id: String,
@@ -26,6 +28,8 @@ pub struct JobSpec {
     pub not_before_ms: Option<u64>,
     #[serde(default)]
     pub inputs: Vec<String>,
+    #[serde(default)]
+    pub sandbox: SandboxMode,
 }
 
 impl JobSpec {
@@ -98,9 +102,11 @@ pub struct Job {
     pub output: Option<String>,
     pub last_error: Option<String>,
     pub enqueued_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leases: Vec<Lease>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JobOutcome {
     pub success: bool,
     pub exit_code: Option<i32>,

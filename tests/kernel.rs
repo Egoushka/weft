@@ -3,6 +3,7 @@ use tempfile::tempdir;
 use weft::capability::CapabilityRequest;
 use weft::executor::execute_next;
 use weft::hash::strip_sha256_prefix;
+use weft::sandbox::SandboxMode;
 use weft::scheduler::{JobOutcome, JobSpec, JobState};
 use weft::{Error, Kernel};
 
@@ -17,6 +18,7 @@ fn spec(id: &str, priority: i32, requires: Vec<CapabilityRequest>) -> JobSpec {
         retry_backoff_ms: 0,
         not_before_ms: None,
         inputs: Vec::new(),
+        sandbox: SandboxMode::Auto,
     }
 }
 
@@ -245,6 +247,7 @@ fn executor_runs_and_stores_outputs() {
         retry_backoff_ms: 0,
         not_before_ms: None,
         inputs: Vec::new(),
+        sandbox: SandboxMode::None,
     };
     kernel.enqueue(job).unwrap();
     let report = execute_next(&mut kernel, 1_234).unwrap().unwrap();

@@ -14,6 +14,12 @@ pub enum Error {
     UnknownGrant(String),
     Duplicate(String),
     InvalidInput(String),
+    Crypto(String),
+    Sandbox(String),
+    Api {
+        kind: String,
+        message: String,
+    },
     InvalidState {
         job: String,
         state: String,
@@ -40,6 +46,9 @@ impl Display for Error {
             Error::UnknownGrant(id) => write!(f, "unknown grant: {id}"),
             Error::Duplicate(what) => write!(f, "already exists: {what}"),
             Error::InvalidInput(what) => write!(f, "invalid input: {what}"),
+            Error::Crypto(what) => write!(f, "crypto error: {what}"),
+            Error::Sandbox(what) => write!(f, "sandbox: {what}"),
+            Error::Api { message, .. } => write!(f, "{message}"),
             Error::InvalidState { job, state, action } => {
                 write!(f, "job {job} is {state}; cannot {action}")
             }
@@ -60,6 +69,27 @@ impl Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// Stable short kind used in protocol error responses.
+    pub fn kind(&self) -> &str {
+        match self {
+            Error::Io(_) => "io",
+            Error::Json(_) => "json",
+            Error::CorruptLog { .. } => "corrupt_log",
+            Error::UnknownHash(_) => "unknown_hash",
+            Error::UnknownJob(_) => "unknown_job",
+            Error::UnknownGrant(_) => "unknown_grant",
+            Error::Duplicate(_) => "duplicate",
+            Error::InvalidInput(_) => "invalid_input",
+            Error::Crypto(_) => "crypto",
+            Error::Sandbox(_) => "sandbox",
+            Error::Api { kind, .. } => kind.as_str(),
+            Error::InvalidState { .. } => "invalid_state",
+            Error::CapabilityDenied { .. } => "capability_denied",
+        }
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(value: std::io::Error) -> Self {

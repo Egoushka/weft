@@ -1,8 +1,12 @@
-use crate::capability::{describe, grant_covers, validate_grant, CapabilityRequest, Grant};
+use crate::capability::{
+    describe, grant_entitled, is_budget_kind, scope_covers, validate_grant, CapabilityRequest,
+    Grant, Lease, LeaseView,
+};
 use crate::cas::Cas;
 use crate::error::{Error, Result};
 use crate::event::{now_ms, Event, EventLog};
 use crate::scheduler::{Job, JobOutcome, JobSpec, JobState, StartedJob};
+use crate::sign::{Identity, IdentityInfo};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -14,12 +18,13 @@ struct State {
     next_grant: u64,
 }
 
-/// OS-1 kernel: one durable directory with an append-only event log, a CAS,
-/// capability grants, and a replayable scheduler. Every mutation is an event.
+/// OS-2 kernel: one durable directory with a signed append-only event log, a
+/// CAS, capability grants with budget leases, and a replayable scheduler.
 pub struct Kernel {
     dir: PathBuf,
     cas: Cas,
     log: EventLog,
+    identity: Identity,
     state: State,
 }
 
@@ -29,10 +34,31 @@ impl Kernel {
         std::fs::create_dir_all(&dir)?;
         let cas = Cas::new(dir.join("cas"))?;
         let log = EventLog::open(dir.join("events.jsonl"))?;
+        let key_path = dir.join("identity.key");
+        let identity = if key_path.exists() {
+            Identity::load(&key_path)?
+        } else if log.is_empty() {
+            let (identity, _) = Identity::load_or_create(&key_path)?;
+            identity
+        } else {
+            return Err(Error::CorruptLog {
+                line: 1,
+                reason: "event log exists without identity.key; refusing unsigned state".into(),
+            });
+        };
+        for event in log.events() {
+            event
+                .verify_signature(&identity)
+                .map_err(|reason| Error::CorruptLog {
+                    line: event.seq as usize,
+                    reason,
+                })?;
+        }
         let mut kernel = Self {
             dir,
             cas,
             log,
+            identity,
             state: State {
                 jobs: BTreeMap::new(),
                 grants: BTreeMap::new(),
@@ -50,6 +76,18 @@ impl Kernel {
         &self.dir
     }
 
+    pub fn key_path(&self) -> PathBuf {
+        self.dir.join("identity.key")
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub fn identity_info(&self) -> IdentityInfo {
+        self.identity.info()
+    }
+
     pub fn cas(&self) -> &Cas {
         &self.cas
     }
@@ -62,14 +100,18 @@ impl Kernel {
         self.log.head()
     }
 
-    pub fn verify(&self) -> usize {
-        self.log.len()
+    /// Re-verify the hash chain and every Ed25519 event signature.
+    pub fn verify(&self) -> Result<usize> {
+        self.log.verify(&self.identity)
     }
 
     fn commit(&mut self, kind: &str, payload: Value, at_ms: Option<u64>) -> Result<Event> {
-        let event = self
-            .log
-            .append(kind, payload, at_ms.unwrap_or_else(now_ms))?;
+        let event = self.log.append(
+            kind,
+            payload,
+            at_ms.unwrap_or_else(now_ms),
+            Some(&self.identity),
+        )?;
         self.apply(&event)?;
         Ok(event)
     }
@@ -119,6 +161,7 @@ impl Kernel {
                     output: None,
                     last_error: None,
                     enqueued_seq: event.seq,
+                    leases: Vec::new(),
                     spec,
                 };
                 self.state.jobs.insert(job.spec.id.clone(), job);
@@ -126,16 +169,47 @@ impl Kernel {
             "job.started" => {
                 let id: String = parse_field(event, "id")?;
                 let attempt: u32 = parse_field(event, "attempt")?;
+                let leases: Vec<Lease> = parse_field(event, "leases")?;
+                for lease in &leases {
+                    if !lease.amount.is_finite() || lease.amount <= 0.0 {
+                        return Err(corrupt(event, "invalid lease amount".into()));
+                    }
+                    let grant = self.state.grants.get_mut(&lease.grant_id).ok_or_else(|| {
+                        corrupt(event, format!("unknown lease grant {}", lease.grant_id))
+                    })?;
+                    if grant.revoked || grant.kind != lease.kind {
+                        return Err(corrupt(
+                            event,
+                            format!("lease grant {} is unusable", lease.grant_id),
+                        ));
+                    }
+                    let remaining = grant.remaining.as_mut().ok_or_else(|| {
+                        corrupt(
+                            event,
+                            format!("lease grant {} has no budget", lease.grant_id),
+                        )
+                    })?;
+                    if *remaining + 1e-9 < lease.amount {
+                        return Err(corrupt(
+                            event,
+                            format!("lease grant {} exhausted", lease.grant_id),
+                        ));
+                    }
+                    *remaining = (*remaining - lease.amount).max(0.0);
+                }
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Running;
                 job.attempts_started = attempt;
                 job.not_before_ms = None;
                 job.last_error = None;
+                job.leases = leases;
             }
             "job.retried" => {
                 let id: String = parse_field(event, "id")?;
                 let next: u64 = parse_field(event, "not_before_ms")?;
                 let error: String = parse_field(event, "error")?;
+                let leases = self.take_job_leases(event, &id)?;
+                self.refund_leases(event, &leases)?;
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Queued;
                 job.not_before_ms = Some(next);
@@ -149,10 +223,14 @@ impl Kernel {
                 job.output = output;
                 job.last_error = None;
                 job.not_before_ms = None;
+                // The budget reserved at start is now consumed permanently.
+                job.leases.clear();
             }
             "job.failed" => {
                 let id: String = parse_field(event, "id")?;
                 let error: String = parse_field(event, "error")?;
+                let leases = self.take_job_leases(event, &id)?;
+                self.refund_leases(event, &leases)?;
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Failed;
                 job.last_error = Some(error);
@@ -160,6 +238,8 @@ impl Kernel {
             "job.cancelled" => {
                 let id: String = parse_field(event, "id")?;
                 let reason: Option<String> = parse_field(event, "reason")?;
+                let leases = self.take_job_leases(event, &id)?;
+                self.refund_leases(event, &leases)?;
                 let job = self.job_mut(event, &id)?;
                 job.state = JobState::Cancelled;
                 job.last_error = reason;
@@ -174,6 +254,32 @@ impl Kernel {
             .jobs
             .get_mut(id)
             .ok_or_else(|| corrupt(event, format!("event names unknown job {id}")))
+    }
+
+    fn take_job_leases(&mut self, event: &Event, id: &str) -> Result<Vec<Lease>> {
+        let job = self.job_mut(event, id)?;
+        Ok(std::mem::take(&mut job.leases))
+    }
+
+    fn refund_leases(&mut self, event: &Event, leases: &[Lease]) -> Result<()> {
+        for lease in leases {
+            let grant = self.state.grants.get_mut(&lease.grant_id).ok_or_else(|| {
+                corrupt(event, format!("refund unknown grant {}", lease.grant_id))
+            })?;
+            let remaining = grant.remaining.as_mut().ok_or_else(|| {
+                corrupt(
+                    event,
+                    format!("refund grant {} has no budget", lease.grant_id),
+                )
+            })?;
+            *remaining += lease.amount;
+            if let Some(max) = grant.max {
+                if *remaining > max {
+                    *remaining = max;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn grant(&mut self, kind: &str, scope: Option<String>, max: Option<f64>) -> Result<Grant> {
@@ -207,6 +313,21 @@ impl Kernel {
             .filter(|g| !g.revoked)
             .cloned()
             .collect()
+    }
+
+    pub fn leases(&self) -> Vec<LeaseView> {
+        let mut out = Vec::new();
+        for job in self.state.jobs.values() {
+            for lease in &job.leases {
+                out.push(LeaseView {
+                    job_id: job.spec.id.clone(),
+                    grant_id: lease.grant_id.clone(),
+                    kind: lease.kind.clone(),
+                    amount: lease.amount,
+                });
+            }
+        }
+        out
     }
 
     pub fn revoke_grant(&mut self, id: &str) -> Result<Grant> {
@@ -281,10 +402,67 @@ impl Kernel {
                     .state
                     .grants
                     .values()
-                    .any(|grant| grant_covers(req, grant))
+                    .any(|grant| crate::capability::grant_covers(req, grant))
             })
             .map(describe)
             .collect()
+    }
+
+    /// Deterministically assign each requirement to an active grant and reserve
+    /// budget amounts, respecting reservations already planned in this call.
+    fn plan_leases(&self, requests: &[CapabilityRequest]) -> Option<Vec<Lease>> {
+        let mut reserved: BTreeMap<String, f64> = BTreeMap::new();
+        let mut leases = Vec::new();
+        for req in requests {
+            if req.kind.trim().is_empty() {
+                return None;
+            }
+            if is_budget_kind(&req.kind) && req.max.is_none() {
+                return None;
+            }
+            let needs_lease = req.max.is_some() || is_budget_kind(&req.kind);
+            let mut chosen: Option<(String, Option<f64>)> = None;
+            for grant in self.state.grants.values() {
+                if grant.revoked || grant.kind != req.kind {
+                    continue;
+                }
+                if !scope_covers(grant.scope.as_deref(), req.scope.as_deref()) {
+                    continue;
+                }
+                if needs_lease {
+                    let need = req.max?;
+                    if !need.is_finite() || need <= 0.0 {
+                        continue;
+                    }
+                    let Some(remaining) = grant.remaining else {
+                        continue;
+                    };
+                    let used = reserved.get(&grant.id).copied().unwrap_or(0.0);
+                    if remaining - used + 1e-9 < need {
+                        continue;
+                    }
+                    chosen = Some((grant.id.clone(), Some(need)));
+                } else {
+                    if let Some(remaining) = grant.remaining {
+                        if remaining <= 0.0 {
+                            continue;
+                        }
+                    }
+                    chosen = Some((grant.id.clone(), None));
+                }
+                break;
+            }
+            let (grant_id, amount) = chosen?;
+            if let Some(amount) = amount {
+                *reserved.entry(grant_id.clone()).or_insert(0.0) += amount;
+                leases.push(Lease {
+                    grant_id,
+                    kind: req.kind.clone(),
+                    amount,
+                });
+            }
+        }
+        Some(leases)
     }
 
     pub fn enqueue(&mut self, spec: JobSpec) -> Result<Job> {
@@ -312,23 +490,38 @@ impl Kernel {
         if job.state != JobState::Queued {
             return Ok(None);
         }
-        let missing = self.missing_requirements(&job.spec.requires);
-        if missing.is_empty() {
+        let missing: Vec<String> = job
+            .spec
+            .requires
+            .iter()
+            .filter(|req| {
+                !self
+                    .state
+                    .grants
+                    .values()
+                    .any(|grant| grant_entitled(req, grant))
+            })
+            .map(describe)
+            .collect();
+        if missing.is_empty() && self.plan_leases(&job.spec.requires).is_some() {
             Ok(None)
-        } else {
+        } else if !missing.is_empty() {
             Ok(Some(format!(
                 "missing capabilities: {}",
                 missing.join(", ")
             )))
+        } else {
+            Ok(Some(
+                "insufficient available budget for requested leases".into(),
+            ))
         }
     }
 
     /// Pick the highest-priority (then oldest) queued, unlocked, capability-
-    /// satisfied job and mark it running. No polling is built into the kernel:
-    /// callers advance it when new events or time wake it.
+    /// satisfied job, reserve its budget leases, and mark it running.
     pub fn start_next(&mut self, now_ms: u64) -> Result<Option<StartedJob>> {
         let candidate = {
-            let mut best: Option<&Job> = None;
+            let mut best: Option<(&Job, Vec<Lease>)> = None;
             for job in self.state.jobs.values() {
                 if job.state != JobState::Queued {
                     continue;
@@ -336,29 +529,29 @@ impl Kernel {
                 if job.not_before_ms.is_some_and(|t| t > now_ms) {
                     continue;
                 }
-                if !self.missing_requirements(&job.spec.requires).is_empty() {
+                let Some(leases) = self.plan_leases(&job.spec.requires) else {
                     continue;
-                }
+                };
                 let replace = match best {
                     None => true,
-                    Some(current) => {
+                    Some((current, _)) => {
                         job.spec.priority > current.spec.priority
                             || (job.spec.priority == current.spec.priority
                                 && job.enqueued_seq < current.enqueued_seq)
                     }
                 };
                 if replace {
-                    best = Some(job);
+                    best = Some((job, leases));
                 }
             }
-            best.map(|job| (job.spec.id.clone(), job.attempts_started + 1))
+            best.map(|(job, leases)| (job.spec.id.clone(), job.attempts_started + 1, leases))
         };
-        let Some((id, attempt)) = candidate else {
+        let Some((id, attempt, leases)) = candidate else {
             return Ok(None);
         };
         self.commit(
             "job.started",
-            json!({ "id": &id, "attempt": attempt }),
+            json!({ "id": &id, "attempt": attempt, "leases": &leases }),
             Some(now_ms),
         )?;
         let job = self.state.jobs.get(&id).expect("started job exists");

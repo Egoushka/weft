@@ -2,11 +2,13 @@
 
 ## Event log
 
-`events.jsonl` is append-only. Each record carries `seq`, `prev`, `at_ms`, `kind`, `payload`, and `hash`. `hash` is SHA-256 of canonical JSON of the other fields; `prev` is the previous record's hash, starting from 64 zeros. Opening scans every line, checks contiguous sequence, chain link, and record hash, then replays into memory.
+`events.jsonl` is append-only. Each record carries `seq`, `prev`, `at_ms`, `kind`, `payload`, `hash`, plus `key` and `sig`. `hash` is SHA-256 of canonical JSON of the record body including `key` but excluding `sig`; `prev` is the previous record's hash, starting from 64 zeros. `sig` is Ed25519 over the domain-separated message `weft/v1/event\n<hash>`.
 
-The chain detects edits, deletions, and reorderings. It does not yet prove authorship; event signing comes with policy keys in a later OS slice.
+The kernel identity lives at `<dir>/identity.key` as PKCS#8 v2 bytes with mode 0600. Opening an empty directory generates it atomically; opening a log that has events but is missing its identity is refused. Every new event is signed. Opening validates sequence, chain links, record hashes, then verifies each event signature against the state identity before replay; `Kernel::verify` repeats the checks for an already-open kernel. Replacing `key` breaks the body hash, and removing or changing `sig` fails signature verification.
 
-`payload` is a JSON value serialized with stable struct order and sorted map keys. Before event hashes become an external contract, replace this with RFC 8785 canonicalization, matching Keel.
+Key ids are `sha256:<hex of raw 32-byte public key>`; public keys and signatures travel as base64url without padding. Manifest envelopes use a separate domain separator, `weft/v1/manifest\n<sha256 hex digest>`, over the RFC 8785-style canonical JSON of their `body`.
+
+`payload` is a JSON value serialized with stable struct order and sorted map keys. Before event hashes become an external contract, replace this with full RFC 8785 canonicalization, matching Keel.
 
 ## CAS
 
@@ -14,14 +16,15 @@ Objects are stored by SHA-256 under `cas/objects/<first two hex>/<hash>`. Writes
 
 Large values pass as hashes, not copies. Tool payloads and execution reports should live in the CAS; events carry keys and small metadata.
 
-## Capabilities
+## Capabilities and leases
 
 A capability grant is `(id, kind, scope?, max?, remaining?, revoked)`. Requests carry `(kind, scope?, max?)`.
 
 - Scope containment is boundary-aware prefix matching: `$workspace/read` covers `$workspace/read/src` but not `$workspace/reader`. `:` is the authority boundary for host:port scopes. `*` and an omitted grant scope mean unrestricted.
 - Budget kinds (`spend.usd`, `time.seconds`, `spend.charge`) require a positive `max` and track `remaining`. `consume` refuses an overdraft.
-- Admission checks that every request is covered by at least one active grant. OS-1 does not reserve shared budgets for simultaneously starting jobs; OS-2 issues per-job leases.
-- Capability checks gate admission and budget accounting. They are not an OS isolation boundary until the host adapter enforces them on syscalls/files/sockets/secrets.
+- Admission checks entitlement (kind, scope, ceiling) and then plans budget leases. A lease is `(grant_id, kind, amount)` recorded in `job.started`; applying `job.started` subtracts it from `remaining` atomically with the transition to running. Attempts that retry, fail terminally, or are cancelled refund their leases (capped at grant `max`); success consumes them permanently.
+- `blocked_reason` distinguishes a missing/revoked capability from a temporarily unavailable budget, so concurrent jobs holding leases do not look like missing grants.
+- Capability checks gate admission and budget accounting. The sandbox adapter is the isolation boundary for executed jobs.
 
 The manifest's declared capabilities are requests. The runtime profile's grants are the ceiling. Intersection of the two is the effective authority.
 
@@ -36,20 +39,50 @@ queued --start--> running --success--> succeeded
 queued/running --cancel--> cancelled
 ```
 
-`start_next(now_ms)` selects the highest-priority queued job (ties broken by earliest `enqueued_seq`) whose `not_before_ms <= now_ms` and whose capability requests are covered. It emits `job.started` and clears the stored error. Retry backoff is `retry_backoff_ms * 2^(attempt-1)`, capped at a shift of 20.
+`start_next(now_ms)` selects the highest-priority queued job (ties broken by earliest `enqueued_seq`) whose `not_before_ms <= now_ms` and whose capability requests are entitled and have enough free budget for planned leases. It emits `job.started` with attempt count and leases, and clears the stored error. Retry backoff is `retry_backoff_ms * 2^(attempt-1)`, capped at a shift of 20.
 
 There is no internal ticker or sleep loop. A host wakes the scheduler on new events, completions, or the earliest `not_before_ms`. This keeps replay deterministic and avoids polling churn.
 
-`execute_next` is the OS-1 convenience runner: it starts the next job, runs its argv in the state directory (or relative `cwd`), stores stdout/stderr and a JSON result bundle in the CAS, and records the outcome. It is deliberately isolated from the kernel so OS-2 can replace process spawning with a capability-enforcing host adapter.
+## Sandbox adapter
+
+`JobSpec.sandbox` is `none`, `auto`, or `required`. `executor::execute_next` starts the next job and executes it under a plan derived from `sandbox::build_policy`:
+
+- `fs.read` and `fs.list` become read-only mounts; `fs.write` becomes a read-write mount.
+- `process.exec` is required for sandboxed execution. A scoped `process.exec` restricts executables inside `$workspace` to that subpath; executables without a `/` are resolved by PATH inside the sandbox and system runtime paths (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) remain available read-only.
+- Scopes must be `$workspace` or `$workspace/<relative>`; absolute paths, `..`, wildcards on filesystem kinds, and symlinks resolving outside the workspace are refused. `cwd` must resolve inside the workspace and be covered by a mount.
+- `net.connect`/`net.listen` accept only omitted/`*` scope, which shares the host network namespace; scoped authority is rejected because the namespace backend cannot filter individual hosts/ports. Without a network grant the sandbox gets no network namespace.
+- Unsupported capability kinds are refused rather than silently ignored.
+
+The preferred backend is `bwrap` (bubblewrap): `--die-with-parent --new-session --unshare-all --cap-drop ALL --clearenv`, minimal `PATH`, optional `--share-net`, `--proc /proc`, `--dev /dev`, `--tmpfs /tmp`, read-only runtime binds, granted workspace binds at their host paths, `--chdir`, and the job argv. A util-linux `unshare --user --map-root-user --mount --pid --fork --kill-child --propagation private` fallback builds a temporary chroot with the same mounts and is selected only if a probe confirms unprivileged user namespaces work. `detect_backend` prefers bubblewrap.
+
+`plan_command` resolves mode against the detected backend: `required` fails with a sandbox error when none exists, `auto` falls back to direct execution and records a note when none exists, and `none` always runs directly. Policy validation errors are still refused in `required` and `auto`. stdout/stderr and a result bundle containing `exitCode`, stdout/stderr hashes, and sandbox backend/enforcement/note are stored in the CAS. `RunReport` includes the same sandbox fields.
+
+## Daemon protocol and console
+
+`weft serve --socket PATH` owns a kernel and listens on a Unix domain socket. Each request is one JSON line:
+
+```json
+{ "id": "optional-correlation", "op": "job.add", "params": { "job": { } } }
+```
+
+Each response is one JSON line:
+
+```json
+{ "id": "optional-correlation", "ok": true, "result": { } }
+```
+
+or `{ "ok": false, "error": { "kind": "invalid_input", "message": "..." } }`. Operations cover `init`, `status`, `identity`, `verify`, `log`, `cas.put`/`cas.get`/`cas.has`, `cap.grant`/`cap.list`/`cap.revoke`/`cap.consume`/`cap.leases`, `job.add`/`job.list`/`job.show`/`job.start`/`job.finish`/`job.cancel`, and `run.next`. A mutex serializes state changes; connections can be handled concurrently. Stale sockets are removed, but a live listener is never stolen.
+
+The CLI is a client over the same operations, either in-process (`--dir DIR`) or remote (`--socket PATH`). `weft console` runs an interactive line shell over the same client; `console::run_io` is testable with any `BufRead`/`Write`.
 
 ## OS boundary and host choice
 
-The kernel has no host-specific calls except filesystem persistence and, in `executor.rs`, an explicitly optional process runner. That separation is the important design choice.
+The kernel has no host-specific calls except filesystem persistence and, in `executor.rs` + `sandbox.rs`, the explicitly optional process adapter. That separation is the important design choice.
 
 Recommended host path:
 
 1. User-space process on Linux/macOS, service-managed; CLI/TUI over a socket.
-2. Add WASM/WASI component tools and a native sandbox adapter (namespaces/seccomp or bubblewrap); capabilities become enforced.
+2. Add WASM/WASI component tools and a native sandbox adapter (namespaces/seccomp or bubblewrap); capabilities become enforced as they are today for filesystem/process/network namespaces, then tighten syscalls/resources.
 3. Package as a minimal boot image with Weft as init or as a unikernel appliance.
 4. Only if demanded, port the kernel to a capability microkernel; keep Linux as a supported host simultaneously.
 
@@ -57,4 +90,4 @@ A custom hardware kernel is not the first version of freedom. Owning the object 
 
 ## Manifest relation
 
-`keel/v1` (separate repository) describes what a tool or repo exposes: types, tools, actions, artifacts, capabilities, proofs, bindings, and agent guidance. Weft consumes Keel manifests for jobs/services later: job requirements map to `capabilities`/`requires`, action keys map to events/CAS, and proofs map to signed records keyed by content. Neither project should depend on the other's internal code.
+`keel/v1` (separate repository) describes what a tool or repo exposes: types, tools, actions, artifacts, capabilities, proofs, bindings, and agent guidance. Weft consumes Keel manifests for jobs/services later: job requirements map to `capabilities`/`requires`, action keys map to events/CAS, and proofs map to signed records keyed by content. Weft's signed envelope format is intentionally small (`format: weft/v1/manifest`, `body`, `alg`, `key`, `key_id`, `digest`, `sig`) so it can wrap a Keel manifest without coupling the two implementations. Neither project should depend on the other's internal code.

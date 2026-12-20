@@ -2,50 +2,80 @@
 
 **Weft** is a small user-space kernel for a work-only computer. It owns the durable state a work OS needs before it owns a screen or a bootloader:
 
-- append-only, hash-chained **event log**
+- append-only, hash-chained, **Ed25519-signed event log**
 - content-addressed **object store (CAS)**
-- capability-gated **scheduler**
-- console-first **CLI**
+- capability-gated **scheduler** with **budget leases**
+- **OS sandbox adapter** for executed jobs (bubblewrap preferred, unshare fallback)
+- **Unix-socket daemon**, remote CLI, and console-first shell
 
-It is OS-1: the kernel is a standalone Rust crate and binary, not an OS distribution. A later shell (console/TUI, services, host adapter) composes it into the full work OS.
+It is OS-2: the kernel is a standalone Rust crate and binary, not an OS distribution. A later shell (Loom: console/TUI, services, host packaging) composes it into the full work OS.
 
 ## Run
 
 ```bash
 cargo test
 cargo run -- --dir .weft-demo init
+cargo run -- --dir .weft-demo identity
 cargo run -- --dir .weft-demo cap grant --kind process.exec --scope '$workspace'
+cargo run -- --dir .weft-demo cap grant --kind fs.read --scope '$workspace'
 cargo run -- --dir .weft-demo cap grant --kind spend.usd --scope ci --max 5
-cargo run -- --dir .weft-demo job add --id hello --priority 1 \
-  --require 'process.exec:$workspace' -- sh -c 'printf hello'
+cargo run -- --dir .weft-demo job add --id hello --sandbox required \
+  --require 'process.exec:$workspace' --require 'fs.read:$workspace' \
+  --require 'spend.usd:ci@2' -- sh -c 'printf hello'
 cargo run -- --dir .weft-demo job run-next
-cargo run -- --dir .weft-demo job list
+cargo run -- --dir .weft-demo cap leases
 cargo run -- --dir .weft-demo verify
+```
+
+`--sandbox required` refuses to run when no host sandbox backend is available; use `--sandbox auto` to fall back to direct execution with a report note, or `--sandbox none` to skip policy enforcement.
+
+Daemon and console:
+
+```bash
+cargo run -- --dir .weft-demo serve --socket /tmp/weft.sock &
+cargo run -- --dir .weft-demo --socket /tmp/weft.sock status
+cargo run -- --dir .weft-demo --socket /tmp/weft.sock console
+```
+
+Signed manifest envelopes:
+
+```bash
+cargo run -- --dir .weft-demo manifest sign manifest.json > signed.json
+cargo run -- manifest verify signed.json --key <public_key>
 ```
 
 State layout:
 
 ```
-<dir>/events.jsonl              hash-chained append-only events
+<dir>/identity.key              Ed25519 PKCS#8 identity (mode 0600)
+<dir>/events.jsonl              signed, hash-chained append-only events
 <dir>/cas/objects/ab/<hash>     content-addressed blobs
 ```
 
-## Scope of OS-1
+## Scope of OS-2
 
 Implemented:
 
-- every state change is an event; reopening replays the event log and rejects tampering in the chain
+- every state change is an event signed by the state identity; reopening verifies the hash chain and every Ed25519 signature and rejects unsigned, retargeted, or tampered logs
+- identity is generated atomically as `identity.key` (PKCS#8, mode 0600) when an empty state directory is opened; a non-empty log without its identity is refused
 - SHA-256 CAS with atomic writes and byte verification
 - capability grants with kind, scope containment, revocation, and budget consumption
+- budget kinds require `max`; starting a job reserves per-job leases atomically in `job.started`, succeeds consume them, and retry/failure/cancel refund them
 - durable job queue with priority, ordering, `not_before`, retry backoff, cancellation, and capability admission
-- `job run-next` starts a child, stores stdout/stderr and a result bundle in the CAS, and records success/failure
+- `job run-next` builds a sandbox policy from capability requests: `fs.read`/`fs.list` become read-only mounts, `fs.write` read-write mounts, `process.exec` gates/validates the executable and scope, and `net.connect`/`net.listen` map only wildcard network access (or no network namespace). Scope escapes, symlinks leaving `$workspace`, unsupported kinds, and scoped network requests are refused.
+- host adapter prefers `bwrap` (bubblewrap) with an empty root, cleared environment, `--unshare-all`, `--die-with-parent`, minimal read-only runtime binds, granted workspace mounts, `/proc`, `/dev`, and `/tmp`; a util-linux `unshare` user/mount/pid namespace fallback is selected only when its probe succeeds
+- `SandboxMode` (`none`, `auto`, `required`): `required` refuses with a sandbox error when no backend exists; `auto` records a fallback note and runs directly when no backend exists
+- stdout, stderr, and a JSON result bundle including sandbox backend/enforcement metadata are stored in the CAS
+- `serve --socket PATH` speaks newline-delimited JSON over a Unix socket; the CLI with `--socket PATH` and an interactive `console` shell use the same operation protocol
+- signed manifest envelopes use a domain-separated Ed25519 signature over the canonical JSON digest (`weft/v1/manifest`)
 
 Deliberately not yet:
 
-- an actual OS sandbox around child processes: OS-1 checks capabilities before starting a job; it does not confine syscalls, files, sockets, or secrets. OS-2 adds a host adapter (WASM/WASI and/or Linux namespace/seccomp/bubblewrap) and guarantees those grants.
-- budget reservation across concurrently running jobs (remaining budget is checked and consumed, not leased)
-- signatures on events/manifests; the log chain detects edits and reordering, not a forged rewrite
-- network protocol, daemon loop, TUI, or multi-host replication
+- seccomp filters, cgroup/resource ceilings, or syscall-level confinement beyond namespaces/chroot
+- fine-grained network address filtering (non-wildcard network scopes are rejected rather than approximated)
+- host service packaging (systemd/launchd unit), bootable image, or WASM/WASI tool runtime
+- multi-host replication or distributed consensus
+- the Loom graphical shell
 
 ## Why a separate kernel and OS
 
@@ -65,12 +95,14 @@ Keep the kernel crate free of host assumptions so a Linux adapter, WASM/WASI exe
 | `cap.revoked` | a grant was disabled |
 | `cap.consumed` | budget was debited |
 | `job.enqueued` | a job spec entered the durable queue |
-| `job.started` | a job was admitted and marked running (attempt count) |
-| `job.retried` | a failed attempt returned to the queue with `not_before_ms` |
-| `job.succeeded` | a running attempt completed successfully |
-| `job.failed` | retries were exhausted or absent |
-| `job.cancelled` | a queued/running job was cancelled |
+| `job.started` | a job was admitted and marked running (attempt count and reserved leases) |
+| `job.retried` | a failed attempt returned to the queue with `not_before_ms`; leases refunded |
+| `job.succeeded` | a running attempt completed successfully; leases consumed |
+| `job.failed` | retries were exhausted or absent; leases refunded |
+| `job.cancelled` | a queued/running job was cancelled; leases refunded |
+
+Every event carries the signing key and signature; `weft verify` rechecks both the chain and the signatures.
 
 ## Bootstrap plan
 
-OS-1 is this crate. OS-2 should add the host execution adapter and capability enforcement, then a daemon protocol and console shell. The manifest standard (`keel/v1`) is a separate project so it can be adopted without adopting this OS.
+OS-1 built the durable kernel (event log, CAS, scheduler, capabilities). OS-2 adds signed events/manifests, budget leases, sandbox enforcement, the daemon protocol, and the console shell. The manifest standard (`keel/v1`) is a separate project so it can be adopted without adopting this OS.
