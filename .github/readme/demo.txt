@@ -1,0 +1,17 @@
+$ rm -rf /tmp/weft-readme-demo && cargo run --quiet -- --dir /tmp/weft-readme-demo init
+{
+  "dir": "/tmp/weft-readme-demo",
+  "events": 0,
+  "head": "0000000000000000000000000000000000000000000000000000000000000000",
+  "identity": {
+    "algorithm": "ed25519",
+    "key_id": "sha256:b3f8d49c7fd93db7fa0aed31879469b88618b31293b835e8bb39fc18cbd3a635",
+    "public_key": "zSeAN_oWqLSUBq-GuZ9ISQh57GEKhCX7DHsth5cvCdA"
+  }
+}
+$ cargo run --quiet -- --dir /tmp/weft-readme-demo verify
+{
+  "events": 0,
+  "head": "0000000000000000000000000000000000000000000000000000000000000000",
+  "ok": true
+}

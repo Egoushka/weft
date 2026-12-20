@@ -1,0 +1,16 @@
+name: readme
+on:
+  pull_request:
+    paths: [README.md, ".github/readme/**", ".github/workflows/readme.yml"]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  readme:
+    uses: Egoushka/ci/.github/workflows/readme.yml@v1
+    with:
+      ci-ref: v1

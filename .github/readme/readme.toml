@@ -1,0 +1,18 @@
+# README system (Egoushka/ci readme-kit): the banner, the promise line and the demo are drawn from this file.
+name = "weft"
+promise = "Weft is a work-only user-space kernel: a signed event log, a content-addressed store, capability grants with budget leases, and a sandboxed job executor."
+kind = "library"
+tags = ["Rust", "kernel", "event log", "sandbox", "CAS"]
+
+[demo]
+title = "initialize a kernel state directory, then verify its signed event log"
+cols = 88
+
+[[demo.step]]
+cmd = "rm -rf /tmp/weft-readme-demo && cargo run --quiet -- --dir /tmp/weft-readme-demo init"
+
+[[demo.step]]
+cmd = "cargo run --quiet -- --dir /tmp/weft-readme-demo verify"
+
+[quickstart]
+image = "rust:1"
