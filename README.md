@@ -1,14 +1,53 @@
-# Weft
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/banner-dark.svg">
+  <img alt="weft: Weft is a work-only user-space kernel: a signed event log, a content-addressed store, capability grants with budget leases, and a sandboxed job executor." src=".github/readme/banner-light.svg" width="100%">
+</picture>
 
-**Weft** is a small user-space kernel for a work-only computer. It owns the durable state a work OS needs before it owns a screen or a bootloader:
+<p>
+  <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-5f5a51"></a>
+</p>
+
+Weft is a work-only user-space kernel: a signed event log, a content-addressed store, capability grants with budget leases, and a sandboxed job executor.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/demo-dark.svg">
+  <img alt="Terminal recording: initialize a kernel state directory, then verify its signed event log" src=".github/readme/demo-light.svg">
+</picture>
+
+<sub>Recorded with <code>cargo run -- --dir /tmp/weft-readme-demo init</code> and <code>verify</code>.</sub>
+
+## Quickstart
+
+You need Rust stable and git. This clones the crate, builds it, initializes a fresh state directory with an Ed25519 identity, and verifies the signed event log.
+
+```sh
+git clone --depth 1 https://github.com/Egoushka/weft
+cd weft
+cargo build --locked --quiet
+rm -rf /tmp/weft-quickstart
+target/debug/weft --dir /tmp/weft-quickstart init
+target/debug/weft --dir /tmp/weft-quickstart verify
+```
+
+## What it does
+
+Weft is a small user-space kernel for a work-only computer. It owns the durable state a work OS needs before it owns a screen or a bootloader:
 
 - append-only, hash-chained, **Ed25519-signed event log**
 - content-addressed **object store (CAS)**
 - capability-gated **scheduler** with **budget leases**
-- **OS sandbox adapter** for executed jobs (bubblewrap preferred, unshare fallback)
+- **OS sandbox adapter** for executed jobs (bubblewrap preferred, unshare fallback, Linux Landlock when namespaces are unavailable)
 - **Unix-socket daemon**, remote CLI, and console-first shell
 
 It is OS-2: the kernel is a standalone Rust crate and binary, not an OS distribution. A later shell ([Loom](https://github.com/Egoushka/loom): console/TUI, services, host packaging) composes it into the full work OS.
+
+## What it does not do
+
+- No seccomp filters, cgroup/resource ceilings, or syscall-level confinement beyond namespaces/chroot/Landlock.
+- No fine-grained network address filtering: non-wildcard network scopes are rejected rather than approximated.
+- No host service packaging (systemd/launchd unit), bootable image, or WASM/WASI tool runtime yet.
+- No multi-host replication or distributed consensus.
+- No graphical shell; the shell layer is Loom, and the first interface is the console and JSON protocol.
 
 ## Run
 
@@ -109,3 +148,7 @@ Every event carries the signing key and signature; `weft verify` rechecks both t
 ## Bootstrap plan
 
 OS-1 built the durable kernel (event log, CAS, scheduler, capabilities). OS-2 adds signed events/manifests, budget leases, sandbox enforcement, the daemon protocol, and the console shell. The manifest standard ([`keel/v1`](https://github.com/Egoushka/keel)) is a separate project so it can be adopted without adopting this OS.
+
+## Help and feedback
+
+Questions, bug reports and ideas go to [issues](https://github.com/Egoushka/weft/issues). Include the subcommand, the state directory layout if relevant (never the private `identity.key`), and the full JSON error or output.

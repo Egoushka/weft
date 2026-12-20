@@ -14,3 +14,5 @@ permissions:
 jobs:
   outsider:
     uses: Egoushka/ci/.github/workflows/outsider.yml@v1
+    with:
+      container: "rust:1"
