@@ -21,6 +21,7 @@ pub mod ops;
 pub mod protocol;
 pub mod sandbox;
 pub mod scheduler;
+pub mod secrets;
 pub mod server;
 pub mod sign;
 

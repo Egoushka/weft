@@ -1,11 +1,13 @@
 use crate::error::{Error, Result};
 use crate::kernel::Kernel;
 use crate::sandbox::{
-    build_policy, detect_backend, plan_command, Backend, ExecutionPlan, SandboxMode,
+    build_policy, detect_backend, plan_command, Backend, ExecutionPlan, SandboxMode, DEFAULT_PATH,
 };
 use crate::scheduler::{JobOutcome, JobSpec, StartedJob};
+use crate::secrets::SecretStore;
 use serde::Serialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -121,6 +123,16 @@ fn run_command(mut command: Command, timeout_ms: Option<u64>) -> CommandResult {
     }
 }
 
+fn apply_environment(command: &mut Command, declared: &BTreeMap<String, String>) {
+    command.env_clear();
+    if !declared.contains_key("PATH") {
+        command.env("PATH", DEFAULT_PATH);
+    }
+    for (name, value) in declared {
+        command.env(name, value);
+    }
+}
+
 fn build_plan(workspace: &Path, spec: &JobSpec, backend: Option<Backend>) -> Result<ExecutionPlan> {
     match spec.sandbox {
         SandboxMode::None => Ok(ExecutionPlan {
@@ -140,11 +152,11 @@ fn build_plan(workspace: &Path, spec: &JobSpec, backend: Option<Backend>) -> Res
 /// the job's sandbox mode, store stdout/stderr and a result bundle in the CAS,
 /// and record the outcome in the event log.
 ///
-/// Policy refusals (unsupported capability kinds/scopes, or no backend in
-/// `required` mode) fail the job and return the sandbox error rather than
-/// leaving a running job with held leases.
+/// Policy refusals (unsupported capability kinds/scopes, missing secrets, or
+/// no backend in `required` mode) fail the job and return the error rather
+/// than leaving a running job with held leases.
 pub fn execute_next(kernel: &mut Kernel, now_ms: u64) -> Result<Option<RunReport>> {
-    execute_next_with_backend(kernel, now_ms, detect_backend())
+    execute_next_with(kernel, now_ms, detect_backend(), &SecretStore::from_env())
 }
 
 /// Same as [`execute_next`], with an explicit backend choice. Passing `None`
@@ -154,15 +166,39 @@ pub fn execute_next_with_backend(
     now_ms: u64,
     backend: Option<Backend>,
 ) -> Result<Option<RunReport>> {
+    execute_next_with(kernel, now_ms, backend, &SecretStore::from_env())
+}
+
+/// Same as [`execute_next`], resolving secret references from `secrets`.
+pub fn execute_next_with_secrets(
+    kernel: &mut Kernel,
+    now_ms: u64,
+    secrets: &SecretStore,
+) -> Result<Option<RunReport>> {
+    execute_next_with(kernel, now_ms, detect_backend(), secrets)
+}
+
+pub fn execute_next_with(
+    kernel: &mut Kernel,
+    now_ms: u64,
+    backend: Option<Backend>,
+    secrets: &SecretStore,
+) -> Result<Option<RunReport>> {
     let Some(started) = kernel.start_next(now_ms)? else {
         return Ok(None);
     };
-    execute_started(kernel, started, now_ms, backend).map(Some)
+    execute_started(kernel, started, now_ms, backend, secrets).map(Some)
 }
 
 /// Start and execute one named queued job, leaving other queued jobs alone.
 pub fn execute_job(kernel: &mut Kernel, id: &str, now_ms: u64) -> Result<RunReport> {
-    execute_job_with_backend(kernel, id, now_ms, detect_backend())
+    execute_job_with(
+        kernel,
+        id,
+        now_ms,
+        detect_backend(),
+        &SecretStore::from_env(),
+    )
 }
 
 /// Same as [`execute_job`], with an explicit sandbox backend choice.
@@ -172,8 +208,28 @@ pub fn execute_job_with_backend(
     now_ms: u64,
     backend: Option<Backend>,
 ) -> Result<RunReport> {
+    execute_job_with(kernel, id, now_ms, backend, &SecretStore::from_env())
+}
+
+/// Same as [`execute_job`], resolving secret references from `secrets`.
+pub fn execute_job_with_secrets(
+    kernel: &mut Kernel,
+    id: &str,
+    now_ms: u64,
+    secrets: &SecretStore,
+) -> Result<RunReport> {
+    execute_job_with(kernel, id, now_ms, detect_backend(), secrets)
+}
+
+pub fn execute_job_with(
+    kernel: &mut Kernel,
+    id: &str,
+    now_ms: u64,
+    backend: Option<Backend>,
+    secrets: &SecretStore,
+) -> Result<RunReport> {
     let started = kernel.start_job(id, now_ms)?;
-    execute_started(kernel, started, now_ms, backend)
+    execute_started(kernel, started, now_ms, backend, secrets)
 }
 
 fn execute_started(
@@ -181,10 +237,28 @@ fn execute_started(
     started: StartedJob,
     now_ms: u64,
     backend: Option<Backend>,
+    secrets: &SecretStore,
 ) -> Result<RunReport> {
     let spec = started.spec;
     let plan = match build_plan(kernel.workspace(), &spec, backend) {
         Ok(plan) => plan,
+        Err(error) => {
+            let message = error.to_string();
+            kernel.finish(
+                &started.id,
+                JobOutcome {
+                    success: false,
+                    exit_code: None,
+                    output: None,
+                    error: Some(message),
+                },
+                now_ms,
+            )?;
+            return Err(error);
+        }
+    };
+    let environment = match secrets.resolve_bindings(&spec.environment) {
+        Ok(environment) => environment,
         Err(error) => {
             let message = error.to_string();
             kernel.finish(
@@ -207,6 +281,7 @@ fn execute_started(
         .ok_or_else(|| Error::InvalidInput("job command is empty".into()))?;
     let mut command = Command::new(program);
     command.args(&plan.argv[1..]);
+    apply_environment(&mut command, &environment);
     let working_dir = match &spec.cwd {
         Some(rel) => kernel.workspace().join(rel),
         None => kernel.workspace().to_path_buf(),

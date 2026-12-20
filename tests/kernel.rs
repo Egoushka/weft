@@ -18,6 +18,7 @@ fn spec(id: &str, priority: i32, requires: Vec<CapabilityRequest>) -> JobSpec {
         retry_backoff_ms: 0,
         not_before_ms: None,
         inputs: Vec::new(),
+        environment: Default::default(),
         sandbox: SandboxMode::Auto,
         timeout_ms: None,
     }
@@ -248,6 +249,7 @@ fn executor_runs_and_stores_outputs() {
         retry_backoff_ms: 0,
         not_before_ms: None,
         inputs: Vec::new(),
+        environment: Default::default(),
         sandbox: SandboxMode::None,
         timeout_ms: None,
     };

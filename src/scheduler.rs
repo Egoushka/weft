@@ -2,9 +2,54 @@ use crate::capability::{validate_request, CapabilityRequest, Lease};
 use crate::error::{Error, Result};
 use crate::sandbox::SandboxMode;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 fn default_max_attempts() -> u32 {
     1
+}
+
+/// How one declared process environment variable is produced. `value` is
+/// public manifest data; `secret` is a logical secret-store item name resolved
+/// by the host at execution time. Secret values never enter a job spec.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum EnvironmentBinding {
+    Value { value: String },
+    Secret { secret: String },
+}
+
+impl EnvironmentBinding {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            EnvironmentBinding::Value { .. } => Ok(()),
+            EnvironmentBinding::Secret { secret } => {
+                if !is_valid_secret_name(secret) {
+                    return Err(Error::InvalidInput(
+                        "secret binding must name a logical secret".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Manifest/key representation that never contains a secret value.
+    pub fn public_form(&self) -> Self {
+        self.clone()
+    }
+}
+
+pub fn is_valid_environment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+pub fn is_valid_secret_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        && name.len() <= 128
 }
 
 /// What a caller asks the scheduler to run. Admission is capability-gated;
@@ -28,6 +73,8 @@ pub struct JobSpec {
     pub not_before_ms: Option<u64>,
     #[serde(default)]
     pub inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, EnvironmentBinding>,
     #[serde(default)]
     pub sandbox: SandboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +102,14 @@ impl JobSpec {
         }
         for input in &self.inputs {
             validate_relative_path(input)?;
+        }
+        for (name, binding) in &self.environment {
+            if !is_valid_environment_name(name) {
+                return Err(Error::InvalidInput(format!(
+                    "invalid environment variable name {name:?}"
+                )));
+            }
+            binding.validate()?;
         }
         for req in &self.requires {
             validate_request(req)?;

@@ -49,6 +49,8 @@ There is no internal ticker or sleep loop. A host wakes the scheduler on new eve
 
 ## Sandbox adapter
 
+`JobSpec.environment` is a map of variable names to environment bindings. A `value` binding is public manifest data; a `secret` binding names one host secret-store item and fails the job before spawn when unavailable. The executor clears the child environment and applies only declared bindings plus a minimal `PATH` when unset, so host variables do not leak implicitly. Secrets resolve from `WEFT_SECRETS_DIR/<logical-name>` (recommended mode 0600, one trailing newline stripped) or `WEFT_SECRET_<UPPER_SNAKE_NAME>`; secret values never enter event payloads, job specs, argv, reports, or error text.
+
 `JobSpec.sandbox` is `none`, `auto`, or `required`. `executor::execute_next` starts the next job and executes it under a plan derived from `sandbox::build_policy`:
 
 - `fs.read` and `fs.list` become read-only mounts; `fs.write` becomes a read-write mount.

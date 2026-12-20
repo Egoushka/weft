@@ -96,7 +96,7 @@ impl ExecutionPlan {
 }
 
 const RUNTIME_PATHS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn policy_error(message: impl Into<String>) -> Error {
     Error::Sandbox(message.into())
@@ -324,10 +324,6 @@ pub fn build_bwrap_args(policy: &SandboxPolicy) -> Vec<String> {
         "--unshare-all".into(),
         "--cap-drop".into(),
         "ALL".into(),
-        "--clearenv".into(),
-        "--setenv".into(),
-        "PATH".into(),
-        DEFAULT_PATH.into(),
     ];
     if policy.network {
         argv.push("--share-net".into());

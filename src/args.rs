@@ -223,6 +223,7 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
         retry_backoff_ms,
         not_before_ms,
         inputs,
+        environment: Default::default(),
         sandbox,
         timeout_ms,
     })

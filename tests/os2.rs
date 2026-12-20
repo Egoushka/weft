@@ -34,6 +34,7 @@ fn spec(id: &str, requires: Vec<CapabilityRequest>, sandbox: SandboxMode) -> Job
         retry_backoff_ms: 0,
         not_before_ms: None,
         inputs: Vec::new(),
+        environment: Default::default(),
         sandbox,
         timeout_ms: None,
     }
@@ -309,7 +310,6 @@ fn sandbox_policy_builds_bwrap_and_unshare_plans() {
         "--die-with-parent",
         "--new-session",
         "--unshare-all",
-        "--clearenv",
         "--share-net",
         "--proc",
         "--dev",
@@ -318,6 +318,10 @@ fn sandbox_policy_builds_bwrap_and_unshare_plans() {
     ] {
         assert!(bwrap.iter().any(|arg| arg == flag), "missing {flag}");
     }
+    // The executor clears the environment and applies declared bindings to
+    // the child, so no environment or secret value appears in bwrap argv.
+    assert!(!bwrap.iter().any(|arg| arg == "--clearenv"));
+    assert!(!bwrap.iter().any(|arg| arg == "--setenv"));
     let read_source = read_mount.source.to_string_lossy().into_owned();
     let read_dest = read_mount.dest.to_string_lossy().into_owned();
     assert!(bwrap
