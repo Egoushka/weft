@@ -1,0 +1,20 @@
+# Rendered by `ws repos apply` from the repo contract; change context/repo-contract/products.toml, not this file.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag: { description: "existing tag to (re)publish", required: true }
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    uses: Egoushka/ci/.github/workflows/release-binary-rust.yml@v1
+    secrets: inherit
+    with:
+      tag: ${{ inputs.tag }}
+      binary: "weft"
