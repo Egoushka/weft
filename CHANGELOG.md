@@ -1,6 +1,13 @@
 # Changelog
 
 
+## v0.1.1 (2026-12-21)
+
+### Fixes
+- **sandbox:** Compile without Landlock on non-Linux hosts (#7)
+
+
+
 ## v0.1.0 (2026-12-21)
 
 ### Features
