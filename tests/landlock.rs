@@ -149,3 +149,12 @@ fn landlock_backend_enforces_tcp_network_capability() -> Result<()> {
     assert_eq!(text.trim(), "111", "expected ECONNREFUSED, got {text:?}");
     Ok(())
 }
+
+#[test]
+fn landlock_availability_is_reported_on_every_host() {
+    // Linux reports what its kernel exposes; non-Linux builds compile with an unsupported fallback and report false.
+    #[cfg(not(target_os = "linux"))]
+    assert!(!landlock_available());
+    #[cfg(target_os = "linux")]
+    let _ = landlock_available();
+}
