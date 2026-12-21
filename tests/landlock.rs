@@ -29,6 +29,7 @@ fn job(id: &str, command: Vec<String>, requires: Vec<CapabilityRequest>) -> JobS
         environment: Default::default(),
         sandbox: SandboxMode::Required,
         timeout_ms: Some(10_000),
+        limits: Default::default(),
     }
 }
 

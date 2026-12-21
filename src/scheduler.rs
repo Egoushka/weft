@@ -9,6 +9,78 @@ fn default_max_attempts() -> u32 {
     1
 }
 
+/// Optional POSIX resource ceilings applied to the child process before exec.
+/// Every field is a positive value; unset means the host default. CPU is in
+/// seconds (`RLIMIT_CPU`), memory is address-space bytes (`RLIMIT_AS`), file
+/// size is bytes (`RLIMIT_FSIZE`), open files is `RLIMIT_NOFILE`, and
+/// processes is `RLIMIT_NPROC`. Limits are always lowered, never raised.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourceLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<u64>,
+}
+
+impl ResourceLimits {
+    pub fn is_empty(&self) -> bool {
+        self.cpu_seconds.is_none()
+            && self.memory_bytes.is_none()
+            && self.file_size_bytes.is_none()
+            && self.open_files.is_none()
+            && self.processes.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("cpuSeconds", self.cpu_seconds),
+            ("memoryBytes", self.memory_bytes),
+            ("fileSizeBytes", self.file_size_bytes),
+            ("openFiles", self.open_files),
+            ("processes", self.processes),
+        ] {
+            if value == Some(0) {
+                return Err(Error::InvalidInput(format!(
+                    "limits.{name} must be at least 1"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the configured limits to the current process or a forked child.
+    /// Intended to run once in `pre_exec`, before exec replaces the image.
+    pub fn apply(&self) -> std::io::Result<()> {
+        macro_rules! set_limit {
+            ($resource:expr, $value:expr) => {
+                if let Some(value) = $value {
+                    let limit = libc::rlimit {
+                        rlim_cur: value as libc::rlim_t,
+                        rlim_max: value as libc::rlim_t,
+                    };
+                    // SAFETY: `limit` is a valid pointer to a libc::rlimit.
+                    if unsafe { libc::setrlimit($resource, &limit) } != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+            };
+        }
+        set_limit!(libc::RLIMIT_CPU, self.cpu_seconds);
+        set_limit!(libc::RLIMIT_AS, self.memory_bytes);
+        set_limit!(libc::RLIMIT_FSIZE, self.file_size_bytes);
+        set_limit!(libc::RLIMIT_NOFILE, self.open_files);
+        set_limit!(libc::RLIMIT_NPROC, self.processes);
+        Ok(())
+    }
+}
+
 /// How one declared process environment variable is produced. `value` is
 /// public manifest data; `secret` is a logical secret-store item name resolved
 /// by the host at execution time. Secret values never enter a job spec.
@@ -139,6 +211,8 @@ pub struct JobSpec {
     pub sandbox: SandboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
+    pub limits: ResourceLimits,
 }
 
 impl JobSpec {
@@ -157,6 +231,7 @@ impl JobSpec {
         if self.timeout_ms == Some(0) {
             return Err(Error::InvalidInput("timeout_ms must be at least 1".into()));
         }
+        self.limits.validate()?;
         if let Some(cwd) = &self.cwd {
             validate_relative_path(cwd)?;
         }

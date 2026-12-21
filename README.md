@@ -36,14 +36,14 @@ Weft is a small user-space kernel for a work-only computer. It owns the durable 
 - append-only, hash-chained, **Ed25519-signed event log**
 - content-addressed **object store (CAS)**
 - capability-gated **scheduler** with **budget leases**
-- **OS sandbox adapter** for executed jobs (bubblewrap preferred, unshare fallback, Linux Landlock when namespaces are unavailable)
+- **OS sandbox adapter** and per-job POSIX resource ceilings for executed jobs (bubblewrap preferred, unshare fallback, Linux Landlock when namespaces are unavailable)
 - **Unix-socket daemon**, remote CLI, and console-first shell
 
 It is OS-2: the kernel is a standalone Rust crate and binary, not an OS distribution. A later shell ([Loom](https://github.com/Egoushka/loom): console/TUI, services, host packaging) composes it into the full work OS.
 
 ## What it does not do
 
-- No seccomp filters, cgroup/resource ceilings, or syscall-level confinement beyond namespaces/chroot/Landlock.
+- No seccomp filters, cgroup accounting, or syscall-level confinement beyond namespaces/chroot/Landlock and POSIX rlimits.
 - No fine-grained network address filtering: non-wildcard network scopes are rejected rather than approximated.
 - No host service packaging (systemd/launchd unit), bootable image, or WASM/WASI tool runtime yet.
 - No multi-host replication or distributed consensus.
@@ -66,7 +66,7 @@ cargo run -- --dir .weft-demo cap leases
 cargo run -- --dir .weft-demo verify
 ```
 
-`--sandbox required` refuses to run when no host sandbox backend is available; use `--sandbox auto` to fall back to direct execution with a report note, or `--sandbox none` to skip policy enforcement. `--dir` holds kernel state; add `--workspace REPO` to execute jobs with `$workspace` set to that checkout, and `--timeout-ms N` on `job add` to bound one attempt.
+`--sandbox required` refuses to run when no host sandbox backend is available; use `--sandbox auto` to fall back to direct execution with a report note, or `--sandbox none` to skip policy enforcement. `--dir` holds kernel state; add `--workspace REPO` to execute jobs with `$workspace` set to that checkout, and `--timeout-ms N` on `job add` to bound one attempt. `job add` also accepts `--cpu-seconds N`, `--memory-bytes N`, `--file-size-bytes N`, `--open-files N`, and `--processes N`; each lowers the matching POSIX rlimit (`RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`) in the child before exec.
 
 Daemon and console:
 

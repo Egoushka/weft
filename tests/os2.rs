@@ -37,6 +37,7 @@ fn spec(id: &str, requires: Vec<CapabilityRequest>, sandbox: SandboxMode) -> Job
         environment: Default::default(),
         sandbox,
         timeout_ms: None,
+        limits: Default::default(),
     }
 }
 
@@ -567,6 +568,96 @@ fn executor_enforces_timeout_and_keeps_attempt_bundle() {
     let output_hash = strip_sha256_prefix(job.attempts[0].output.as_deref().unwrap());
     let bundle: Value = serde_json::from_slice(&kernel.cas().get(output_hash).unwrap()).unwrap();
     assert_eq!(bundle["exitCode"], Value::Null);
+}
+
+#[test]
+fn resource_limits_validate_and_apply() {
+    use weft::scheduler::ResourceLimits;
+
+    let parsed = weft::args::parse_job_add(
+        &[
+            "--id".into(),
+            "cli-limits".into(),
+            "--cpu-seconds".into(),
+            "2".into(),
+            "--memory-bytes".into(),
+            "67108864".into(),
+            "--file-size-bytes".into(),
+            "1048576".into(),
+            "--open-files".into(),
+            "64".into(),
+            "--processes".into(),
+            "16".into(),
+            "--".into(),
+            "true".into(),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.limits,
+        ResourceLimits {
+            cpu_seconds: Some(2),
+            memory_bytes: Some(67_108_864),
+            file_size_bytes: Some(1_048_576),
+            open_files: Some(64),
+            processes: Some(16),
+        }
+    );
+    let err = weft::args::parse_job_add(
+        &[
+            "--open-files".into(),
+            "0".into(),
+            "--".into(),
+            "true".into(),
+        ],
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)));
+
+    let dir = tempdir().unwrap();
+    let mut kernel = Kernel::open(dir.path()).unwrap();
+
+    let mut invalid = spec("bad-limit", Vec::new(), SandboxMode::None);
+    invalid.limits = ResourceLimits {
+        open_files: Some(0),
+        ..Default::default()
+    };
+    let err = kernel.enqueue(invalid).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)));
+
+    let mut output = spec("file-limit", Vec::new(), SandboxMode::None);
+    output.command = vec![
+        "sh".into(),
+        "-c".into(),
+        "dd if=/dev/zero of=big bs=1024 count=8".into(),
+    ];
+    output.limits = ResourceLimits {
+        file_size_bytes: Some(1024),
+        ..Default::default()
+    };
+    kernel.enqueue(output).unwrap();
+    let report = execute_next_with_backend(&mut kernel, 100, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.state, "failed");
+
+    let mut fds = spec("fd-limit", Vec::new(), SandboxMode::None);
+    fds.command = vec![
+        "sh".into(),
+        "-c".into(),
+        "i=3; while [ $i -lt 64 ]; do eval \"exec $i</dev/null\"; i=$((i+1)); done".into(),
+    ];
+    fds.limits = ResourceLimits {
+        open_files: Some(16),
+        ..Default::default()
+    };
+    kernel.enqueue(fds).unwrap();
+    let report = execute_next_with_backend(&mut kernel, 100, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.state, "failed");
 }
 
 #[test]

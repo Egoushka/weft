@@ -291,11 +291,22 @@ fn execute_started(
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    if let Some(landlock) = plan.landlock.clone() {
-        // SAFETY: `apply_landlock` only invokes async-signal-safe syscalls and
-        // closes every descriptor it opens before returning.
+    let limits = spec.limits.clone();
+    let has_limits = !limits.is_empty();
+    if plan.landlock.is_some() || has_limits {
+        let landlock = plan.landlock.clone();
+        // SAFETY: `apply_landlock` and `ResourceLimits::apply` only invoke
+        // async-signal-safe syscalls and close every descriptor opened.
         unsafe {
-            command.pre_exec(move || crate::sandbox::apply_landlock(&landlock));
+            command.pre_exec(move || {
+                if let Some(landlock) = &landlock {
+                    crate::sandbox::apply_landlock(landlock)?;
+                }
+                if has_limits {
+                    limits.apply()?;
+                }
+                Ok(())
+            });
         }
     }
 
