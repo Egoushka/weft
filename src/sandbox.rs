@@ -9,6 +9,8 @@
 //! Policy errors (unsupported capability kinds, escaping scopes, missing
 //! `process.exec`, cwd outside granted mounts) are refused even in auto mode.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use crate::capability::{is_budget_kind, CapabilityRequest};
 use crate::error::{Error, Result};
 use crate::scheduler::JobSpec;
@@ -366,6 +368,7 @@ pub fn build_policy(workspace: &Path, spec: &JobSpec) -> Result<SandboxPolicy> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn probe_landlock_abi() -> Option<u32> {
     let abi = unsafe {
         libc::syscall(
@@ -380,6 +383,11 @@ fn probe_landlock_abi() -> Option<u32> {
     } else {
         None
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_landlock_abi() -> Option<u32> {
+    None
 }
 
 /// Whether this kernel exposes Landlock (ABI 1 or newer).
@@ -425,6 +433,7 @@ fn landlock_rule(path: &Path, access: u64) -> Result<LandlockRule> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn build_landlock_plan(policy: &SandboxPolicy) -> Result<LandlockPlan> {
     let abi = probe_landlock_abi()
         .ok_or_else(|| policy_error("landlock is not available on this kernel"))?;
@@ -468,6 +477,11 @@ fn build_landlock_plan(policy: &SandboxPolicy) -> Result<LandlockPlan> {
     })
 }
 
+#[cfg(not(target_os = "linux"))]
+fn build_landlock_plan(_policy: &SandboxPolicy) -> Result<LandlockPlan> {
+    Err(policy_error("landlock is only available on Linux"))
+}
+
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
@@ -482,6 +496,7 @@ struct LandlockPathBeneathAttr {
 
 /// Restrict the current process (called from `pre_exec` in the child) with a
 /// Landlock ruleset, then allow exec to inherit the restriction.
+#[cfg(target_os = "linux")]
 pub fn apply_landlock(plan: &LandlockPlan) -> std::io::Result<()> {
     let attr = LandlockRulesetAttr {
         handled_access_fs: plan.handled_fs,
@@ -559,6 +574,14 @@ pub fn apply_landlock(plan: &LandlockPlan) -> std::io::Result<()> {
         libc::close(ruleset_fd);
     }
     result
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_landlock(_plan: &LandlockPlan) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "landlock is only available on Linux",
+    ))
 }
 
 /// Full argv for bubblewrap with an empty root populated only by runtime
