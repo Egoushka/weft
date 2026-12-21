@@ -21,6 +21,7 @@ fn spec(id: &str, priority: i32, requires: Vec<CapabilityRequest>) -> JobSpec {
         environment: Default::default(),
         sandbox: SandboxMode::Auto,
         timeout_ms: None,
+        limits: Default::default(),
     }
 }
 
@@ -252,6 +253,7 @@ fn executor_runs_and_stores_outputs() {
         environment: Default::default(),
         sandbox: SandboxMode::None,
         timeout_ms: None,
+        limits: Default::default(),
     };
     kernel.enqueue(job).unwrap();
     let report = execute_next(&mut kernel, 1_234).unwrap().unwrap();

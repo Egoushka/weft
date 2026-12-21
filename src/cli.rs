@@ -447,6 +447,8 @@ fn print_help() {
            job add [options] -- <argv...>\n\
              --id ID --priority N --max-attempts N --backoff-ms N\n\
              --cwd REL --not-before MS --input PATH --timeout-ms N\n\
+             --cpu-seconds N --memory-bytes N --file-size-bytes N\n\
+             --open-files N --processes N\n\
              --sandbox none|auto|required\n\
              --require KIND[:SCOPE][@MAX]   (repeatable)\n\
            job list | job show ID\n\

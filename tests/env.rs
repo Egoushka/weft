@@ -23,6 +23,7 @@ fn job(id: &str, script: &str, environment: BTreeMap<String, EnvironmentBinding>
         environment,
         sandbox: SandboxMode::None,
         timeout_ms: None,
+        limits: Default::default(),
     }
 }
 

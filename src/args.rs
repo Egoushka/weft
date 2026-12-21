@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::event::now_ms;
 use crate::hash::{is_hash_hex, strip_sha256_prefix};
 use crate::sandbox::SandboxMode;
-use crate::scheduler::JobSpec;
+use crate::scheduler::{JobSpec, ResourceLimits};
 use std::path::PathBuf;
 
 pub struct Globals {
@@ -168,6 +168,7 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
     let mut inputs: Vec<String> = Vec::new();
     let mut sandbox = SandboxMode::Auto;
     let mut timeout_ms: Option<u64> = None;
+    let mut limits = ResourceLimits::default();
     let mut i = 0;
     while i < opts.len() {
         match opts[i].as_str() {
@@ -201,6 +202,36 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
                     "--timeout-ms",
                 )?)
             }
+            "--cpu-seconds" => {
+                limits.cpu_seconds = Some(parse_value(
+                    &take_value(opts, &mut i, "--cpu-seconds")?,
+                    "--cpu-seconds",
+                )?)
+            }
+            "--memory-bytes" => {
+                limits.memory_bytes = Some(parse_value(
+                    &take_value(opts, &mut i, "--memory-bytes")?,
+                    "--memory-bytes",
+                )?)
+            }
+            "--file-size-bytes" => {
+                limits.file_size_bytes = Some(parse_value(
+                    &take_value(opts, &mut i, "--file-size-bytes")?,
+                    "--file-size-bytes",
+                )?)
+            }
+            "--open-files" => {
+                limits.open_files = Some(parse_value(
+                    &take_value(opts, &mut i, "--open-files")?,
+                    "--open-files",
+                )?)
+            }
+            "--processes" => {
+                limits.processes = Some(parse_value(
+                    &take_value(opts, &mut i, "--processes")?,
+                    "--processes",
+                )?)
+            }
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unknown job add option {other}"
@@ -213,7 +244,7 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
         Some(id) => id,
         None => next_job_id(existing_ids),
     };
-    Ok(JobSpec {
+    let spec = JobSpec {
         id,
         command: command.to_vec(),
         cwd,
@@ -226,7 +257,10 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
         environment: Default::default(),
         sandbox,
         timeout_ms,
-    })
+        limits,
+    };
+    spec.validate()?;
+    Ok(spec)
 }
 
 /// Split a console line into argv-like tokens with single/double quote and
