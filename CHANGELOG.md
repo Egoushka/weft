@@ -1,6 +1,13 @@
 # Changelog
 
 
+## v0.1.3 (2026-12-21)
+
+### Other
+- Install from releases and document resource ceilings (#10)
+
+
+
 ## v0.1.2 (2026-12-21)
 
 ### Fixes
