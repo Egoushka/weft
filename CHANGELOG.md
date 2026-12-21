@@ -1,6 +1,13 @@
 # Changelog
 
 
+## v0.1.2 (2026-12-21)
+
+### Fixes
+- **build:** Sync Cargo.lock root version with Cargo.toml (#9)
+
+
+
 ## v0.1.1 (2026-12-21)
 
 ### Fixes
