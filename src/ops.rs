@@ -9,6 +9,7 @@ use crate::event::now_ms;
 use crate::executor::execute_next;
 use crate::hash::{is_hash_hex, strip_sha256_prefix};
 use crate::kernel::Kernel;
+use crate::models::{ModelSpec, TraceRecord};
 use crate::scheduler::{JobOutcome, JobSpec, JobState};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -87,7 +88,12 @@ fn status(kernel: &Kernel) -> Value {
             "cancelled": count(JobState::Cancelled)
         },
         "active_grants": kernel.active_grants().len(),
-        "leases": kernel.leases()
+        "leases": kernel.leases(),
+        "models": {
+            "total": kernel.models().len(),
+            "active": kernel.pointers().len()
+        },
+        "traces": kernel.traces().len()
     })
 }
 
@@ -189,6 +195,103 @@ pub fn dispatch(kernel: &mut Kernel, op: &str, params: Value) -> Result<Value> {
             let reason = opt_str(&params, "reason")?;
             let now = opt_u64(&params, "now")?.unwrap_or_else(now_ms);
             Ok(serde_json::to_value(kernel.cancel(&id, reason, now)?)?)
+        }
+        "model.register" => {
+            let spec: ModelSpec = param(&params, "spec")?;
+            Ok(serde_json::to_value(kernel.register_model(spec)?)?)
+        }
+        "model.list" => Ok(serde_json::to_value(kernel.models())?),
+        "model.show" => {
+            let id = param_str(&params, "id")?;
+            let model = kernel
+                .model(&id)
+                .cloned()
+                .ok_or_else(|| Error::UnknownModel(id.clone()))?;
+            let active = kernel
+                .pointers()
+                .get(&model.role)
+                .is_some_and(|current| current == &id);
+            Ok(json!({
+                "model": model,
+                "active": active,
+                "history": kernel.model_history(&model.role)
+            }))
+        }
+        "model.pointers" => Ok(serde_json::to_value(kernel.pointers())?),
+        "model.stage" => {
+            let id = param_str(&params, "id")?;
+            let status = param_str(&params, "status")?;
+            Ok(serde_json::to_value(kernel.stage_model(&id, &status)?)?)
+        }
+        "model.promote" => {
+            let id = param_str(&params, "id")?;
+            let reason = opt_str(&params, "reason")?;
+            Ok(serde_json::to_value(kernel.promote_model(&id, reason)?)?)
+        }
+        "model.rollback" => {
+            let role = param_str(&params, "role")?;
+            let reason = opt_str(&params, "reason")?;
+            Ok(serde_json::to_value(kernel.rollback_model(&role, reason)?)?)
+        }
+        "model.demote" => {
+            let id = param_str(&params, "id")?;
+            let reason = opt_str(&params, "reason")?;
+            Ok(serde_json::to_value(kernel.demote_model(&id, reason)?)?)
+        }
+        "trace.record" => {
+            let trace: TraceRecord = param(&params, "trace")?;
+            Ok(serde_json::to_value(kernel.record_trace(trace)?)?)
+        }
+        "trace.list" => {
+            let mut traces = kernel.traces();
+            if let Some(role) = opt_str(&params, "role")? {
+                traces.retain(|trace| trace.role == role);
+            }
+            if let Some(value) = params.get("verified") {
+                let verified = value.as_bool().ok_or_else(|| {
+                    Error::InvalidInput("parameter verified must be a bool".into())
+                })?;
+                traces.retain(|trace| trace.verified == verified);
+            }
+            if let Some(limit) = opt_u64(&params, "limit")? {
+                traces.truncate(limit as usize);
+            }
+            Ok(serde_json::to_value(traces)?)
+        }
+        "trace.show" => {
+            let id = param_str(&params, "id")?;
+            let trace = kernel
+                .trace(&id)
+                .cloned()
+                .ok_or_else(|| Error::UnknownTrace(id.clone()))?;
+            Ok(serde_json::to_value(trace)?)
+        }
+        "trace.stats" => {
+            let traces = kernel.traces();
+            let mut by_role = std::collections::BTreeMap::<String, usize>::new();
+            let mut by_label = std::collections::BTreeMap::<String, usize>::new();
+            let mut verified = 0usize;
+            let mut abstained = 0usize;
+            let mut cost_usd = 0.0f64;
+            for trace in &traces {
+                *by_role.entry(trace.role.clone()).or_default() += 1;
+                *by_label.entry(trace.label.clone()).or_default() += 1;
+                if trace.verified {
+                    verified += 1;
+                }
+                if trace.abstained {
+                    abstained += 1;
+                }
+                cost_usd += trace.cost_usd;
+            }
+            Ok(json!({
+                "total": traces.len(),
+                "verified": verified,
+                "abstained": abstained,
+                "costUsd": cost_usd,
+                "byRole": by_role,
+                "byLabel": by_label
+            }))
         }
         "run.next" => {
             let now = opt_u64(&params, "now")?.unwrap_or_else(now_ms);
