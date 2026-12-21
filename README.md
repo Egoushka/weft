@@ -29,6 +29,14 @@ target/debug/weft --dir /tmp/weft-quickstart init
 target/debug/weft --dir /tmp/weft-quickstart verify
 ```
 
+### Install a release
+
+Linux x86_64, Linux arm64 and macOS arm64 archives are attached to each [release](https://github.com/Egoushka/weft/releases). The attached `install.sh` downloads the matching archive, verifies its SHA-256 and installs `weft` (by default into `~/.local/bin`):
+
+```sh
+curl -fsSL https://github.com/Egoushka/weft/releases/latest/download/install.sh | sh
+```
+
 ## What it does
 
 Weft is a small user-space kernel for a work-only computer. It owns the durable state a work OS needs before it owns a screen or a bootloader:
@@ -107,13 +115,14 @@ Implemented:
 - when neither is available, a Linux Landlock backend restricts the child before exec: runtime/read-only paths and granted workspace mounts are allowed, other host paths are denied, and without a `net.connect`/`net.listen` grant TCP bind/connect is denied on Landlock ABI 4+ (ABI 1-3 enforce filesystem restrictions only)
 - `JobSpec.environment` maps variable names to `{ "value": "..." }` public literals or `{ "secret": "<logical-name>" }` references; the executor clears the child environment, adds only declared bindings plus a minimal `PATH`, and resolves secrets from `WEFT_SECRETS_DIR/<name>` or `WEFT_SECRET_<NAME>` without putting values in events, argv, reports, or errors
 - `SandboxMode` (`none`, `auto`, `required`): `required` refuses with a sandbox error when no backend exists; `auto` records a fallback note and runs directly when no backend exists
+- per-job POSIX resource ceilings: `JobSpec.limits` (`cpuSeconds`, `memoryBytes`, `fileSizeBytes`, `openFiles`, `processes`) and the matching `job add` CLI flags lower the child's rlimits before exec
 - stdout, stderr, and a JSON result bundle including sandbox backend/enforcement metadata are stored in the CAS
 - `serve --socket PATH` speaks newline-delimited JSON over a Unix socket; the CLI with `--socket PATH` and an interactive `console` shell use the same operation protocol
 - signed manifest envelopes use a domain-separated Ed25519 signature over the canonical JSON digest (`weft/v1/manifest`)
 
 Deliberately not yet:
 
-- seccomp filters, cgroup/resource ceilings, or syscall-level confinement beyond namespaces/chroot
+- seccomp filters, cgroup accounting, or syscall-level confinement beyond namespaces/chroot and POSIX rlimits
 - fine-grained network address filtering (non-wildcard network scopes are rejected rather than approximated)
 - host service packaging (systemd/launchd unit), bootable image, or WASM/WASI tool runtime
 - multi-host replication or distributed consensus
@@ -151,4 +160,4 @@ OS-1 built the durable kernel (event log, CAS, scheduler, capabilities). OS-2 ad
 
 ## Help and feedback
 
-Questions, bug reports and ideas go to [issues](https://github.com/Egoushka/weft/issues). Include the subcommand, the state directory layout if relevant (never the private `identity.key`), and the full JSON error or output.
+Questions, bug reports and ideas go to [issues](https://github.com/Egoushka/weft/issues). Include the subcommand, the state directory layout if relevant (never the private `identity.key`), and the full JSON error or output. There is no separate `doctor` command; run `scripts/check.sh` from a checkout, or `weft verify` on a state directory, as a diagnostic.
