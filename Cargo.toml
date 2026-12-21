@@ -7,7 +7,7 @@ description = "Weft: a small user-space kernel prototype for a work-only compute
 publish = false
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 libc = "0.2"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
