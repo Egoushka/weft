@@ -1,6 +1,6 @@
 [package]
 name = "weft"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Weft: a small user-space kernel prototype for a work-only computer: event log, content-addressed store, scheduler, capabilities"
