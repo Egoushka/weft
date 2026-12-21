@@ -17,6 +17,7 @@ pub mod event;
 pub mod executor;
 pub mod hash;
 pub mod kernel;
+pub mod models;
 pub mod ops;
 pub mod protocol;
 pub mod sandbox;

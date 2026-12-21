@@ -101,3 +101,40 @@ A custom hardware kernel is not the first version of freedom. Owning the object 
 ## Manifest relation
 
 `keel/v1` (separate repository) describes what a tool or repo exposes: types, tools, actions, artifacts, capabilities, proofs, bindings, and agent guidance. Weft consumes Keel manifests for jobs/services later: job requirements map to `capabilities`/`requires`, action keys map to events/CAS, and proofs map to signed records keyed by content. Weft's signed envelope format is intentionally small (`format: weft/v1/manifest`, `body`, `alg`, `key`, `key_id`, `digest`, `sig`) so it can wrap a Keel manifest without coupling the two implementations. Neither project should depend on the other's internal code.
+
+## Model registry and traces (Reflex Farm / Foundry)
+
+The kernel keeps two event-sourced maps alongside grants and jobs. Large
+artifacts and full trace bodies stay in the CAS; events carry signed metadata
+and digests.
+
+- `models`: model id -> `{ id, name, version, role, status, artifactDigest,
+  cardDigest, registeredSeq, updatedSeq, reason? }`. Roles are `conductor`,
+  `scout`, `librarian`, `critic`, `scribe`, `smith`, `residual-prior`, and
+  `teacher`. Digests are normalized `sha256:<64 lowercase hex>`.
+- `pointers`: role -> active model id. There is at most one active pointer per
+  role.
+- `history`: role -> stack of previous active model ids for rollback.
+- `traces`: trace id -> trace metadata (`at`, `role`, `model`, `action`,
+  `label`, `score`, `abstained`, `source`, `latencyMs`, `verified`, `accepted?`,
+  `costUsd`, `promptDigest`, `proofDigest?`, `digest?`, and a privacy
+  `{label, egress}` pair).
+
+Event kinds added: `model.registered`, `model.staged`, `model.promoted`,
+`model.rolled_back`, `model.demoted`, and `trace.recorded`. Replay validates
+every transition; tampering with a status, pointer, or digest fails log load.
+
+Operations: `model.register`, `model.list`, `model.show` (includes active flag
+and role history), `model.pointers`, `model.stage`, `model.promote`,
+`model.rollback`, `model.demote`, `trace.record`, `trace.list` (filters `role`,
+`verified`, `limit`), `trace.show`, `trace.stats`. CLI mirrors them as
+`weft model ...` and `weft trace ...`.
+
+Lifecycle: register as `candidate`, `shadow`, or `canary`; stage between those
+three; promote to `active` for the model's role (the previous active model is
+retired and pushed onto the rollback stack); rollback restores the last active
+model; demote marks a model `failed` and clears its active pointer. A failed
+model cannot be promoted or rolled back onto. Model capabilities use the
+`model.infer`, `model.train`, `model.publish`, `dataset.read`, `dataset.write`,
+and `gpu.rent` kinds. `gpu.rent` requires a positive `max` on both requests
+and grants so a paid rental cannot be authorized without an explicit cap.

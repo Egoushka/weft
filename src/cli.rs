@@ -75,6 +75,8 @@ fn command(client: &mut Client, rest: &[String]) -> Result<()> {
         "cas" => cas_command(client, &rest[1..]),
         "cap" => cap_command(client, &rest[1..]),
         "job" => job_command(client, &rest[1..]),
+        "model" => model_command(client, &rest[1..]),
+        "trace" => trace_command(client, &rest[1..]),
         "run-next" => {
             let now = args::now_from_args(&rest[1..])?;
             print_pretty(&client.call("run.next", json!({ "now": now }))?)
@@ -228,6 +230,140 @@ fn job_command(client: &mut Client, args: &[String]) -> Result<()> {
         Some("cancel") => job_cancel(client, &args[1..]),
         _ => Err(Error::InvalidInput(
             "usage: job add|list|show|start|run-next|finish|cancel ...".into(),
+        )),
+    }
+}
+
+fn model_command(client: &mut Client, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("register") => {
+            let path = args.get(1);
+            let spec = read_json_input(path)?;
+            print_pretty(&client.call("model.register", json!({ "spec": spec }))?)
+        }
+        Some("list") => print_pretty(&client.call("model.list", json!({}))?),
+        Some("pointers") => print_pretty(&client.call("model.pointers", json!({}))?),
+        Some("show") => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidInput("model show needs an id".into()))?;
+            print_pretty(&client.call("model.show", json!({ "id": id }))?)
+        }
+        Some("stage") => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidInput("model stage needs an id".into()))?;
+            let mut status: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--status" => status = Some(take_value(args, &mut i, "--status")?),
+                    other if !other.starts_with("--") && status.is_none() => {
+                        status = Some(other.to_string());
+                    }
+                    other => {
+                        return Err(Error::InvalidInput(format!(
+                            "unknown model stage option {other}"
+                        )))
+                    }
+                }
+                i += 1;
+            }
+            let status = status
+                .ok_or_else(|| Error::InvalidInput("model stage needs a status".into()))?;
+            print_pretty(&client.call("model.stage", json!({ "id": id, "status": status }))?)
+        }
+        Some("promote") => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidInput("model promote needs an id".into()))?;
+            let reason = reason_option(&args[2..])?;
+            print_pretty(&client.call("model.promote", json!({ "id": id, "reason": reason }))?)
+        }
+        Some("rollback") => {
+            let role = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidInput("model rollback needs a role".into()))?;
+            let reason = reason_option(&args[2..])?;
+            print_pretty(&client.call("model.rollback", json!({ "role": role, "reason": reason }))?)
+        }
+        Some("demote") => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidInput("model demote needs an id".into()))?;
+            let reason = reason_option(&args[2..])?;
+            print_pretty(&client.call("model.demote", json!({ "id": id, "reason": reason }))?)
+        }
+        _ => Err(Error::InvalidInput(
+            "usage: model register [FILE|-] | list | pointers | show ID | stage ID STATUS | promote ID [--reason TEXT] | rollback ROLE [--reason TEXT] | demote ID [--reason TEXT]".into(),
+        )),
+    }
+}
+
+fn reason_option(args: &[String]) -> Result<Option<String>> {
+    let mut reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--reason" => reason = Some(take_value(args, &mut i, "--reason")?),
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unknown option {other}; expected --reason TEXT"
+                )))
+            }
+        }
+        i += 1;
+    }
+    Ok(reason)
+}
+
+fn trace_command(client: &mut Client, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("record") => {
+            let path = args.get(1);
+            let trace = read_json_input(path)?;
+            print_pretty(&client.call("trace.record", json!({ "trace": trace }))?)
+        }
+        Some("list") => {
+            let mut params = serde_json::Map::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--role" => {
+                        params.insert(
+                            "role".into(),
+                            Value::String(take_value(args, &mut i, "--role")?),
+                        );
+                    }
+                    "--verified" => {
+                        params.insert("verified".into(), Value::Bool(true));
+                    }
+                    "--unverified" => {
+                        params.insert("verified".into(), Value::Bool(false));
+                    }
+                    "--limit" => {
+                        let limit: u64 = parse_value(&take_value(args, &mut i, "--limit")?, "--limit")?;
+                        params.insert("limit".into(), json!(limit));
+                    }
+                    other => {
+                        return Err(Error::InvalidInput(format!(
+                            "unknown trace list option {other}"
+                        )))
+                    }
+                }
+                i += 1;
+            }
+            print_pretty(&client.call("trace.list", Value::Object(params))?)
+        }
+        Some("show") => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidInput("trace show needs an id".into()))?;
+            print_pretty(&client.call("trace.show", json!({ "id": id }))?)
+        }
+        Some("stats") => print_pretty(&client.call("trace.stats", json!({}))?),
+        _ => Err(Error::InvalidInput(
+            "usage: trace record [FILE|-] | list [--role ROLE] [--verified|--unverified] [--limit N] | show ID | stats".into(),
         )),
     }
 }
@@ -457,6 +593,19 @@ fn print_help() {
            job finish ID (--success|--fail) [--exit N] [--output-file FILE]\n\
              [--error TEXT] [--now MS]\n\
            job cancel ID [--reason TEXT] [--now MS]\n\
+         \n\
+         models (signed registry, one active pointer per role):\n\
+           model register [FILE|-]    register a candidate/shadow/canary model card\n\
+           model list | model pointers | model show ID\n\
+           model stage ID [--status] candidate|shadow|canary\n\
+           model promote ID [--reason TEXT]\n\
+           model rollback ROLE [--reason TEXT]\n\
+           model demote ID [--reason TEXT]\n\
+         \n\
+         traces:\n\
+           trace record [FILE|-]      record signed trace metadata\n\
+           trace list [--role ROLE] [--verified|--unverified] [--limit N]\n\
+           trace show ID | trace stats\n\
          \n\
          state directory: --dir PATH or WEFT_HOME (default .weft)\n\
          remote client: --socket PATH (or start with `serve --socket PATH`)"

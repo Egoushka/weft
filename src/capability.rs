@@ -54,9 +54,9 @@ pub fn validate_request(req: &CapabilityRequest) -> Result<()> {
     if req.kind.trim().is_empty() {
         return Err(Error::InvalidInput("capability kind is empty".into()));
     }
-    if is_budget_kind(&req.kind) && req.max.is_none() {
+    if (is_budget_kind(&req.kind) || req.kind == "gpu.rent") && req.max.is_none() {
         return Err(Error::InvalidInput(format!(
-            "budget capability {} requires max",
+            "capability {} requires max",
             req.kind
         )));
     }
@@ -86,9 +86,9 @@ pub fn validate_grant(kind: &str, scope: Option<&str>, max: Option<f64>) -> Resu
             )));
         }
     }
-    if is_budget_kind(kind) && max.is_none() {
+    if (is_budget_kind(kind) || kind == "gpu.rent") && max.is_none() {
         return Err(Error::InvalidInput(format!(
-            "budget capability {kind} requires max"
+            "capability {kind} requires max"
         )));
     }
     if let Some(scope) = scope {
