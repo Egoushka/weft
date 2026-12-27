@@ -1,6 +1,7 @@
-# README system (Egoushka/ci readme-kit): the banner, the promise line and the demo are drawn from this file.
+# README system (Egoushka/ci readme-kit): the welcome picture's text, the promise line and the demo come from this file.
 name = "weft"
-promise = "Weft is a work-only user-space kernel: a signed event log, a content-addressed store, capability grants with budget leases, and a sandboxed job executor."
+promise = "Weft runs jobs with only the rights and the budget you grant them, in a closed box, and signs every step into a log."
+welcome = "A passport for a job. Stamps allow it to read one folder, run one command and spend up to 5 dollars. Network has no stamp, so it is refused. Each step is signed onto the one before; change one line and the chain breaks."
 kind = "library"
 tags = ["Rust", "kernel", "event log", "sandbox", "CAS"]
 
