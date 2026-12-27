@@ -87,7 +87,7 @@ The CLI is a client over the same operations, either in-process (`--dir DIR`) or
 
 ## OS boundary and host choice
 
-The kernel has no host-specific calls except filesystem persistence and, in `executor.rs` + `sandbox.rs`, the explicitly optional process adapter. That separation is the important design choice.
+The kernel has no host-specific calls except filesystem persistence and, in `executor.rs` + `sandbox/`, the explicitly optional process adapter. That separation is the important design choice.
 
 Recommended host path:
 

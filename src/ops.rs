@@ -2,12 +2,12 @@
 //! console shell. Every operation takes JSON params and returns JSON, so a
 //! local client and a remote client behave identically.
 
+use crate::args::normalize_hash;
 use crate::capability::CapabilityRequest;
 use crate::codec::{b64_decode, b64_encode};
 use crate::error::{Error, Result};
 use crate::event::now_ms;
 use crate::executor::execute_next;
-use crate::hash::{is_hash_hex, strip_sha256_prefix};
 use crate::kernel::Kernel;
 use crate::models::{ModelSpec, TraceRecord};
 use crate::scheduler::{JobOutcome, JobSpec, JobState};
@@ -61,14 +61,6 @@ fn param<T: DeserializeOwned>(params: &Value, name: &str) -> Result<T> {
     let value = required(params, name)?;
     serde_json::from_value(value.clone())
         .map_err(|e| Error::InvalidInput(format!("parameter {name}: {e}")))
-}
-
-fn normalize_hash(raw: &str) -> Result<String> {
-    let hash = strip_sha256_prefix(raw.trim());
-    if !is_hash_hex(hash) {
-        return Err(Error::InvalidInput(format!("not a sha256 hash: {raw}")));
-    }
-    Ok(hash.to_string())
 }
 
 fn status(kernel: &Kernel) -> Value {

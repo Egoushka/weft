@@ -135,13 +135,10 @@ fn apply_environment(command: &mut Command, declared: &BTreeMap<String, String>)
 
 fn build_plan(workspace: &Path, spec: &JobSpec, backend: Option<Backend>) -> Result<ExecutionPlan> {
     match spec.sandbox {
-        SandboxMode::None => Ok(ExecutionPlan {
-            argv: spec.command.clone(),
-            backend: None,
-            enforced: false,
-            note: Some("sandbox disabled".into()),
-            landlock: None,
-        }),
+        SandboxMode::None => Ok(ExecutionPlan::unconfined(
+            spec.command.clone(),
+            "sandbox disabled",
+        )),
         SandboxMode::Auto | SandboxMode::Required => {
             let policy = build_policy(workspace, spec)?;
             plan_command(&policy, backend)
@@ -241,37 +238,19 @@ fn execute_started(
     secrets: &SecretStore,
 ) -> Result<RunReport> {
     let spec = started.spec;
-    let plan = match build_plan(kernel.workspace(), &spec, backend) {
-        Ok(plan) => plan,
+    // A refusal must end the job: a running job would keep its leases held.
+    let prepared = build_plan(kernel.workspace(), &spec, backend)
+        .and_then(|plan| Ok((plan, secrets.resolve_bindings(&spec.environment)?)));
+    let (plan, environment) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
-            let message = error.to_string();
-            kernel.finish(
-                &started.id,
-                JobOutcome {
-                    success: false,
-                    exit_code: None,
-                    output: None,
-                    error: Some(message),
-                },
-                now_ms,
-            )?;
-            return Err(error);
-        }
-    };
-    let environment = match secrets.resolve_bindings(&spec.environment) {
-        Ok(environment) => environment,
-        Err(error) => {
-            let message = error.to_string();
-            kernel.finish(
-                &started.id,
-                JobOutcome {
-                    success: false,
-                    exit_code: None,
-                    output: None,
-                    error: Some(message),
-                },
-                now_ms,
-            )?;
+            let outcome = JobOutcome {
+                success: false,
+                exit_code: None,
+                output: None,
+                error: Some(error.to_string()),
+            };
+            kernel.finish(&started.id, outcome, now_ms)?;
             return Err(error);
         }
     };

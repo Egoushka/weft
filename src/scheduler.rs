@@ -1,6 +1,6 @@
 use crate::capability::{validate_request, CapabilityRequest, Lease};
 use crate::error::{Error, Result};
-use crate::sandbox::SandboxMode;
+use crate::sandbox_mode::SandboxMode;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;

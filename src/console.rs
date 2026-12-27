@@ -3,7 +3,6 @@
 use crate::args as argp;
 use crate::client::Client;
 use crate::error::Result;
-use crate::hash::{is_hash_hex, strip_sha256_prefix};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -131,7 +130,7 @@ fn console_add<W: Write>(client: &mut Client, output: &mut W, args: &[String]) {
             return;
         }
     };
-    let existing = existing_ids(&jobs);
+    let existing = argp::job_ids(&jobs);
     let spec = match argp::parse_job_add(args, &existing) {
         Ok(spec) => spec,
         Err(error) => {
@@ -211,28 +210,11 @@ fn console_cas_get<W: Write>(client: &mut Client, output: &mut W, args: &[String
         let _ = writeln!(output, "error: cas-get needs a hash");
         return;
     };
-    let normalized = strip_sha256_prefix(hash.trim());
-    if !is_hash_hex(normalized) {
+    let Ok(normalized) = argp::normalize_hash(hash) else {
         let _ = writeln!(output, "error: not a sha256 hash: {hash}");
         return;
-    }
+    };
     call_and_print(client, output, "cas.get", json!({ "hash": normalized }));
-}
-
-fn existing_ids(jobs: &Value) -> Vec<String> {
-    jobs.as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|job| {
-                    job.get("spec")
-                        .and_then(|spec| spec.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub fn help_text() -> &'static str {

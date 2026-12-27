@@ -6,6 +6,7 @@ use crate::event::now_ms;
 use crate::hash::{is_hash_hex, strip_sha256_prefix};
 use crate::sandbox::SandboxMode;
 use crate::scheduler::{JobSpec, ResourceLimits};
+use serde_json::Value;
 use std::path::PathBuf;
 
 pub struct Globals {
@@ -22,39 +23,11 @@ pub fn split_global(args: Vec<String>) -> Result<(Globals, Vec<String>)> {
     let mut socket: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        let arg = &args[i];
-        if arg == "--dir" {
-            i += 1;
-            let value = args
-                .get(i)
-                .ok_or_else(|| Error::InvalidInput("--dir needs a path".into()))?;
-            dir = value.clone();
-        } else if let Some(value) = arg.strip_prefix("--dir=") {
-            if value.is_empty() {
-                return Err(Error::InvalidInput("--dir needs a path".into()));
-            }
-            dir = value.to_string();
-        } else if arg == "--workspace" {
-            i += 1;
-            let value = args
-                .get(i)
-                .ok_or_else(|| Error::InvalidInput("--workspace needs a path".into()))?;
+        if let Some(value) = global_value(&args, &mut i, "--dir")? {
+            dir = value;
+        } else if let Some(value) = global_value(&args, &mut i, "--workspace")? {
             workspace = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix("--workspace=") {
-            if value.is_empty() {
-                return Err(Error::InvalidInput("--workspace needs a path".into()));
-            }
-            workspace = Some(PathBuf::from(value));
-        } else if arg == "--socket" {
-            i += 1;
-            let value = args
-                .get(i)
-                .ok_or_else(|| Error::InvalidInput("--socket needs a path".into()))?;
-            socket = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix("--socket=") {
-            if value.is_empty() {
-                return Err(Error::InvalidInput("--socket needs a path".into()));
-            }
+        } else if let Some(value) = global_value(&args, &mut i, "--socket")? {
             socket = Some(PathBuf::from(value));
         } else {
             break;
@@ -69,6 +42,23 @@ pub fn split_global(args: Vec<String>) -> Result<(Globals, Vec<String>)> {
         },
         args[i..].to_vec(),
     ))
+}
+
+/// The path given to `flag` at `args[*i]`, as `--flag PATH` or `--flag=PATH`;
+/// `None` when the argument is something else.
+fn global_value(args: &[String], i: &mut usize, flag: &str) -> Result<Option<String>> {
+    let missing = || Error::InvalidInput(format!("{flag} needs a path"));
+    match args[*i].strip_prefix(flag) {
+        Some("") => {
+            *i += 1;
+            args.get(*i).cloned().map(Some).ok_or_else(missing)
+        }
+        Some(rest) => match rest.strip_prefix('=') {
+            Some("") => Err(missing()),
+            value => Ok(value.map(str::to_string)),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Read the value following a flag, advancing `i` to the value.
@@ -90,6 +80,15 @@ where
 {
     text.parse::<T>()
         .map_err(|_| Error::InvalidInput(format!("invalid {flag}: {text}")))
+}
+
+/// [`take_value`] followed by [`parse_value`] for the same flag.
+pub(crate) fn take_parsed<T: std::str::FromStr>(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<T> {
+    parse_value(&take_value(args, i, flag)?, flag)
 }
 
 pub fn normalize_hash(value: &str) -> Result<String> {
@@ -125,13 +124,23 @@ pub fn now_from_args(args: &[String]) -> Result<u64> {
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--now" {
-            now = parse_value(&take_value(args, &mut i, "--now")?, "--now")?;
+            now = take_parsed(args, &mut i, "--now")?;
         } else {
             return Err(Error::InvalidInput(format!("unknown option {}", args[i])));
         }
         i += 1;
     }
     Ok(now)
+}
+
+/// The ids in a `job.list` answer.
+pub(crate) fn job_ids(jobs: &Value) -> Vec<String> {
+    jobs.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|job| job.get("spec")?.get("id")?.as_str())
+        .map(str::to_string)
+        .collect()
 }
 
 fn next_job_id(existing: &[String]) -> String {
@@ -173,65 +182,26 @@ pub fn parse_job_add(args: &[String], existing_ids: &[String]) -> Result<JobSpec
     while i < opts.len() {
         match opts[i].as_str() {
             "--id" => id = Some(take_value(opts, &mut i, "--id")?),
-            "--priority" => {
-                priority = parse_value(&take_value(opts, &mut i, "--priority")?, "--priority")?
-            }
-            "--max-attempts" => {
-                max_attempts = parse_value(
-                    &take_value(opts, &mut i, "--max-attempts")?,
-                    "--max-attempts",
-                )?
-            }
-            "--backoff-ms" => {
-                retry_backoff_ms =
-                    parse_value(&take_value(opts, &mut i, "--backoff-ms")?, "--backoff-ms")?
-            }
+            "--priority" => priority = take_parsed(opts, &mut i, "--priority")?,
+            "--max-attempts" => max_attempts = take_parsed(opts, &mut i, "--max-attempts")?,
+            "--backoff-ms" => retry_backoff_ms = take_parsed(opts, &mut i, "--backoff-ms")?,
             "--cwd" => cwd = Some(take_value(opts, &mut i, "--cwd")?),
-            "--not-before" => {
-                not_before_ms = Some(parse_value(
-                    &take_value(opts, &mut i, "--not-before")?,
-                    "--not-before",
-                )?)
-            }
+            "--not-before" => not_before_ms = Some(take_parsed(opts, &mut i, "--not-before")?),
             "--require" => requires.push(parse_require(&take_value(opts, &mut i, "--require")?)?),
             "--input" => inputs.push(take_value(opts, &mut i, "--input")?),
             "--sandbox" => sandbox = SandboxMode::parse(&take_value(opts, &mut i, "--sandbox")?)?,
-            "--timeout-ms" => {
-                timeout_ms = Some(parse_value(
-                    &take_value(opts, &mut i, "--timeout-ms")?,
-                    "--timeout-ms",
-                )?)
-            }
+            "--timeout-ms" => timeout_ms = Some(take_parsed(opts, &mut i, "--timeout-ms")?),
             "--cpu-seconds" => {
-                limits.cpu_seconds = Some(parse_value(
-                    &take_value(opts, &mut i, "--cpu-seconds")?,
-                    "--cpu-seconds",
-                )?)
+                limits.cpu_seconds = Some(take_parsed(opts, &mut i, "--cpu-seconds")?)
             }
             "--memory-bytes" => {
-                limits.memory_bytes = Some(parse_value(
-                    &take_value(opts, &mut i, "--memory-bytes")?,
-                    "--memory-bytes",
-                )?)
+                limits.memory_bytes = Some(take_parsed(opts, &mut i, "--memory-bytes")?)
             }
             "--file-size-bytes" => {
-                limits.file_size_bytes = Some(parse_value(
-                    &take_value(opts, &mut i, "--file-size-bytes")?,
-                    "--file-size-bytes",
-                )?)
+                limits.file_size_bytes = Some(take_parsed(opts, &mut i, "--file-size-bytes")?)
             }
-            "--open-files" => {
-                limits.open_files = Some(parse_value(
-                    &take_value(opts, &mut i, "--open-files")?,
-                    "--open-files",
-                )?)
-            }
-            "--processes" => {
-                limits.processes = Some(parse_value(
-                    &take_value(opts, &mut i, "--processes")?,
-                    "--processes",
-                )?)
-            }
+            "--open-files" => limits.open_files = Some(take_parsed(opts, &mut i, "--open-files")?),
+            "--processes" => limits.processes = Some(take_parsed(opts, &mut i, "--processes")?),
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unknown job add option {other}"
