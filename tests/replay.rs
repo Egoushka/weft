@@ -157,3 +157,16 @@ fn console_numbers_jobs_around_taken_ids_and_rejects_bad_hashes() {
     assert!(output.contains("\"job-1\"") && output.contains("\"job-3\""));
     assert!(output.contains("error: not a sha256 hash: sha256:zz"));
 }
+
+#[test]
+fn console_refuses_an_option_without_a_usable_value() {
+    let dir = tempdir().unwrap();
+    let mut client = Client::open_with_workspace(dir.path(), None, None).unwrap();
+    let script = b"grant --kind fs.read --scope\ngrant --kind fs.read --max lots\nrun-next --now soon\ncancel job-1 --reason\n";
+    let mut output = Vec::new();
+    run_io(&mut client, &mut &script[..], &mut output, false).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert_eq!(output.matches("error: ").count(), 4, "{output}");
+    let status = client.call("cap.list", json!({})).unwrap();
+    assert!(!status.to_string().contains("fs.read"), "{status}");
+}

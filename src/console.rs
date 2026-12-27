@@ -2,7 +2,7 @@
 
 use crate::args as argp;
 use crate::client::Client;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -61,11 +61,11 @@ pub fn run_io<R: BufRead, W: Write>(
             "jobs" => call_and_print(client, output, "job.list", json!({})),
             "caps" => call_and_print(client, output, "cap.list", json!({})),
             "leases" => call_and_print(client, output, "cap.leases", json!({})),
-            "grant" => console_grant(client, output, rest),
+            "grant" => report(console_grant(client, output, rest), output),
             "add" => console_add(client, output, rest),
             "show" => console_show(client, output, rest),
-            "cancel" => console_cancel(client, output, rest),
-            "run-next" => console_run_next(client, output, rest),
+            "cancel" => report(console_cancel(client, output, rest), output),
+            "run-next" => report(console_run_next(client, output, rest), output),
             "cas-put" => console_cas_put(client, output, rest),
             "cas-get" => console_cas_get(client, output, rest),
             other => {
@@ -89,30 +89,29 @@ fn call_and_print<W: Write>(client: &mut Client, output: &mut W, op: &str, param
     }
 }
 
-fn console_grant<W: Write>(client: &mut Client, output: &mut W, args: &[String]) {
+fn report<W: Write>(result: Result<()>, output: &mut W) {
+    if let Err(error) = result {
+        let _ = writeln!(output, "error: {error}");
+    }
+}
+
+/// A missing or unreadable option value refuses the command: dropped, `--scope` would widen a grant.
+fn console_grant<W: Write>(client: &mut Client, output: &mut W, args: &[String]) -> Result<()> {
     let mut kind: Option<String> = None;
     let mut scope: Option<String> = None;
     let mut max: Option<f64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--kind" => kind = argp::flag_value(args, &mut i, "--kind").ok(),
-            "--scope" => scope = argp::flag_value(args, &mut i, "--scope").ok(),
-            "--max" => {
-                max = argp::flag_value(args, &mut i, "--max")
-                    .ok()
-                    .and_then(|value| value.parse::<f64>().ok())
-            }
-            other => {
-                let _ = writeln!(output, "error: unknown grant option {other}");
-                return;
-            }
+            "--kind" => kind = Some(argp::take_value(args, &mut i, "--kind")?),
+            "--scope" => scope = Some(argp::take_value(args, &mut i, "--scope")?),
+            "--max" => max = Some(argp::take_parsed(args, &mut i, "--max")?),
+            other => return Err(Error::InvalidInput(format!("unknown grant option {other}"))),
         }
         i += 1;
     }
     let Some(kind) = kind else {
-        let _ = writeln!(output, "error: grant needs --kind KIND");
-        return;
+        return Err(Error::InvalidInput("grant needs --kind KIND".to_string()));
     };
     call_and_print(
         client,
@@ -120,6 +119,7 @@ fn console_grant<W: Write>(client: &mut Client, output: &mut W, args: &[String])
         "cap.grant",
         json!({ "kind": kind, "scope": scope, "max": max }),
     );
+    Ok(())
 }
 
 fn console_add<W: Write>(client: &mut Client, output: &mut W, args: &[String]) {
@@ -149,25 +149,21 @@ fn console_show<W: Write>(client: &mut Client, output: &mut W, args: &[String]) 
     call_and_print(client, output, "job.show", json!({ "id": id }));
 }
 
-fn console_cancel<W: Write>(client: &mut Client, output: &mut W, args: &[String]) {
+fn console_cancel<W: Write>(client: &mut Client, output: &mut W, args: &[String]) -> Result<()> {
     let Some(id) = args.first() else {
-        let _ = writeln!(output, "error: cancel needs a job id");
-        return;
+        return Err(Error::InvalidInput("cancel needs a job id".to_string()));
     };
     let mut reason: Option<String> = None;
     let mut now: Option<u64> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--reason" => reason = argp::flag_value(args, &mut i, "--reason").ok(),
-            "--now" => {
-                now = argp::flag_value(args, &mut i, "--now")
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-            }
+            "--reason" => reason = Some(argp::take_value(args, &mut i, "--reason")?),
+            "--now" => now = Some(argp::take_parsed(args, &mut i, "--now")?),
             other => {
-                let _ = writeln!(output, "error: unknown cancel option {other}");
-                return;
+                return Err(Error::InvalidInput(format!(
+                    "unknown cancel option {other}"
+                )))
             }
         }
         i += 1;
@@ -178,23 +174,25 @@ fn console_cancel<W: Write>(client: &mut Client, output: &mut W, args: &[String]
         "job.cancel",
         json!({ "id": id, "reason": reason, "now": now }),
     );
+    Ok(())
 }
 
-fn console_run_next<W: Write>(client: &mut Client, output: &mut W, args: &[String]) {
+fn console_run_next<W: Write>(client: &mut Client, output: &mut W, args: &[String]) -> Result<()> {
     let mut now: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--now" {
-            now = argp::flag_value(args, &mut i, "--now")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok());
+            now = Some(argp::take_parsed(args, &mut i, "--now")?);
         } else {
-            let _ = writeln!(output, "error: unknown run-next option {}", args[i]);
-            return;
+            return Err(Error::InvalidInput(format!(
+                "unknown run-next option {}",
+                args[i]
+            )));
         }
         i += 1;
     }
     call_and_print(client, output, "run.next", json!({ "now": now }));
+    Ok(())
 }
 
 fn console_cas_put<W: Write>(client: &mut Client, output: &mut W, args: &[String]) {
